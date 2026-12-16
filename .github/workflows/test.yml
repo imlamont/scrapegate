@@ -1,0 +1,26 @@
+name: tests
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+permissions:
+  contents: read
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uv run pytest -q
+        env:
+          SCRAPEGATE_DISABLE_BROWSER: "1"
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: scan for secrets
+        run: docker run --rm -v "$PWD":/repo zricethezav/gitleaks:latest git /repo --no-banner --redact

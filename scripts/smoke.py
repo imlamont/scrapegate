@@ -4,12 +4,13 @@ usage: uv run python scripts/smoke.py [base_url]     (reads SCRAPEGATE_ADMIN_KEY
 Costs ~1 credit per paid provider. Tier-0 providers are free.
 """
 
+import os
 import sys
 
 import httpx
 from dotenv import dotenv_values  # type: ignore[import-not-found]
 
-base = sys.argv[1] if len(sys.argv) > 1 else "http://192.168.8.117:8003"
+base = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SCRAPEGATE_URL", "http://localhost:8003")
 key = dotenv_values(".env").get("SCRAPEGATE_ADMIN_KEY")
 c = httpx.Client(base_url=base, headers={"X-API-Key": key or ""}, timeout=180)
 

@@ -12,7 +12,7 @@ A self-hosted gateway that puts all the **free tiers** of search and scraping AP
  REST :8003 ───► │ FastAPI ─► router ─► tier 0: searxng, local fetch    │
  MCP  :8003/mcp  │   auth/     quota      tier 1: jina, tavily, brave,  │
                  │   policy    cache      exa, firecrawl, scraperapi,   │
-                 │   (SQLite)  fallback   scrapfly, brightdata          │
+                 │   (SQLite)  fallback   scrapfly                      │
                  │                        tier 2: serper (one-time)     │
  SearXNG :8001 ◄─┤ searxng container                                    │
  Playwright :8004┤ browser container (shared; JS rendering)            │
@@ -21,8 +21,12 @@ A self-hosted gateway that puts all the **free tiers** of search and scraping AP
 
 ## Running it
 
+Requires Docker with compose. Ports bind to `127.0.0.1` unless you set `BIND_IP` (for example your LAN IP) in `.env`.
+
 ```bash
-cp .env.example .env                       # add provider keys and SEARXNG_SECRET
+cp .env.example .env                       # add provider keys; set SEARXNG_SECRET (e.g. `openssl rand -hex 32`)
+printf 'PLAYWRIGHT_TOKEN=%s\n' "$(openssl rand -hex 24)" > config/browser.env
+printf 'SCRAPEGATE_BROWSER_WS=ws://browser:3000/%s\n' "$(sed -n 's/PLAYWRIGHT_TOKEN=//p' config/browser.env)" >> config/browser.env
 uv run python scripts/genkey.py me full    # prints the key once; only its hash is stored
 uv run python scripts/genkey.py litellm free
 docker compose up -d --build
@@ -30,10 +34,10 @@ docker compose up -d --build
 
 | URL | What |
 |---|---|
-| `http://192.168.8.117:8003/docs` | REST API docs (Swagger) |
-| `http://192.168.8.117:8003/mcp` | MCP over streamable HTTP |
-| `http://192.168.8.117:8001` | SearXNG UI and JSON API (`/search?format=json`), unchanged from the old setup |
-| `ws://192.168.8.117:8004/<PLAYWRIGHT_TOKEN>` | Shared Playwright server (see below) |
+| `http://<host>:8003/docs` | REST API docs (Swagger) |
+| `http://<host>:8003/mcp` | MCP over streamable HTTP |
+| `http://<host>:8001` | SearXNG UI and JSON API (`/search?format=json`) |
+| `ws://<host>:8004/<PLAYWRIGHT_TOKEN>` | Shared Playwright server (see below) |
 
 Auth: send `X-API-Key: <key>` or `Authorization: Bearer <key>`. Only `/health` and `/docs` are open.
 
@@ -43,7 +47,7 @@ The `browser` service runs `playwright run-server` (headless Chromium/Firefox/We
 ```python
 from playwright.async_api import async_playwright   # client must be playwright 1.66.x
 async with async_playwright() as p:
-    browser = await p.chromium.connect("ws://192.168.8.117:8004/<PLAYWRIGHT_TOKEN>")
+    browser = await p.chromium.connect("ws://<host>:8004/<PLAYWRIGHT_TOKEN>")
 ```
 - The token is in `config/browser.env` (gitignored). A URL without the right path is refused. Rotate it by editing that file and running `docker compose up -d`.
 - Each client gets its own browser context, so no cookies or sessions are shared. Concurrency is capped with `--max-clients` (8) and memory with `mem_limit` (3g).
@@ -54,7 +58,7 @@ async with async_playwright() as p:
 | Endpoint | Notes |
 |---|---|
 | `GET/POST /search?q=&n=&type=web\|news&mode=auto\|neural` | SearXNG first. `mode=neural` goes to Exa. |
-| `GET/POST /scrape?url=&format=markdown\|html\|text&render_js=&antibot=&main_content=` | local → jina → firecrawl/scraperapi/tavily/exa → scrapfly → brightdata |
+| `GET/POST /scrape?url=&format=markdown\|html\|text&render_js=&antibot=&main_content=` | local → jina → firecrawl/scraperapi/tavily/exa → scrapfly |
 | `POST /map {url, limit}` | sitemaps and on-page links, then Firecrawl |
 | `POST /crawl {url, limit, max_depth, include, exclude, allow_paid, provider}` and `GET /crawl/{id}` | Background job. The local crawler uses free sources only unless `allow_paid` is set. `provider: "firecrawl"` uses Firecrawl's crawler instead. |
 | `GET /usage[?refresh=true]` | Per-provider used, cap and reset date. `refresh` pulls provider-reported usage. |
@@ -68,7 +72,7 @@ Every response has `meta.provider`, `meta.credits_used`, `meta.cached` and `meta
 `web_search(query, num_results=5)` is a drop-in replacement for the old searxng-mcp tool: same arguments, same numbered-text output. The other tools are `search`, `scrape_url`, `map_site`, `crawl_site`, `crawl_status` and `provider_usage`.
 
 ```bash
-claude mcp add --transport http scrapegate http://192.168.8.117:8003/mcp --header "X-API-Key: <key>"
+claude mcp add --transport http scrapegate http://<host>:8003/mcp --header "X-API-Key: <key>"
 ```
 
 ## Spend guard details
@@ -85,6 +89,9 @@ claude mcp add --transport http scrapegate http://192.168.8.117:8003/mcp --heade
 Subclass `Provider` (`src/scrapegate/providers/base.py`), register it in `providers/__init__.py`, add a block to `config/providers.yaml` and add its key to `config.py` and `.env.example`.
 
 ## Development
+
+`main` is the release branch: it only gets tested merges from `dev`, and releases are tagged (`v0.1.0`, …). Day-to-day work happens on `dev`, either directly or through feature branches with PRs into `dev`. CI runs the tests and a gitleaks secret scan on both branches.
+
 ```bash
 uv run pytest                         # mocked tests: routing, caps, policies, escalation
 uv run python scripts/smoke.py        # live: one cheap real call per enabled provider
@@ -97,3 +104,11 @@ A `/jobs/*` module built on the scrape router:
 - Remotive and HN Who's Hiring
 - Indeed, Glassdoor and ZipRecruiter via the anti-bot tier
 - Deduplicated storage, saved searches on a schedule, and a `/jobs/new` feed
+
+## Security notes
+- Secrets live only in `.env`, `config/keys.yaml` and `config/browser.env`. All three are gitignored.
+- API keys are stored as SHA-256 hashes. `scripts/genkey.py` prints each key once.
+- Never expose the ports to the internet. They're meant for localhost or a trusted LAN.
+
+## License
+MIT

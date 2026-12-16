@@ -83,14 +83,6 @@ providers:
     ops:
       scrape: {rank: 30, cost: 1, cost_js: 6, cost_antibot: 30}
 
-  brightdata:       # trial/credit based: real money after that. Unit = requests. Verify on dashboard.
-    tier: 1
-    kind: one_time
-    monthly_cap: 500
-    ops:
-      scrape: {rank: 40, cost: 1}       # needs BRIGHTDATA_ZONE (Web Unlocker zone)
-      search: {rank: 30, cost: 1}       # needs BRIGHTDATA_SERP_ZONE (SERP API zone)
-
   serper:           # 2,500 one-time free Google queries -> used last
     tier: 2
     kind: one_time

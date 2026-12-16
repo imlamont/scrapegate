@@ -11,7 +11,7 @@ from scrapegate.router.engine import RoutingError
 from scrapegate.schemas import ScrapeRequest
 
 
-@pytest.mark.parametrize("ip", ["10.0.0.1", "192.168.8.117", "172.16.5.5", "127.0.0.1", "169.254.169.254",
+@pytest.mark.parametrize("ip", ["10.0.0.1", "192.168.1.50", "172.16.5.5", "127.0.0.1", "169.254.169.254",
                                 "100.64.0.1", "100.127.255.254", "0.0.0.0", "224.0.0.1", "::1", "fe80::1",
                                 "fd00::1", "fc00::1", "::ffff:192.168.1.1", "::ffff:127.0.0.1", "garbage"])
 def test_private_ips_rejected(ip):
@@ -24,7 +24,7 @@ def test_public_ips_accepted(ip):
 
 
 @pytest.mark.parametrize("url", ["http://localhost/", "http://foo.localhost/", "http://printer.local/",
-                                 "http://db.internal/", "http://192.168.8.1/", "http://[::1]/",
+                                 "http://db.internal/", "http://192.168.1.1/", "http://[::1]/",
                                  "ftp://93.184.215.14/", "file:///etc/passwd"])
 async def test_blocked_urls(url):
     with pytest.raises(BlockedTarget, match="blocked target"):
@@ -73,7 +73,7 @@ async def test_service_scrape_blocks_lan(make_service):
     svc = await make_service()
     with respx.mock(assert_all_called=False) as m:
         with pytest.raises(RoutingError) as ei:
-            await svc.scrape(ScrapeRequest(url="http://192.168.8.117:4000/"), POLICIES["full"])
+            await svc.scrape(ScrapeRequest(url="http://192.168.1.50:4000/"), POLICIES["full"])
         assert ei.value.status == 400
         assert m.calls.call_count == 0
 
