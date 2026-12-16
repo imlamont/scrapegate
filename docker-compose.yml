@@ -1,6 +1,6 @@
 # scrapegate: aggregator API (+MCP) with a bundled SearXNG.
 # Both run on the host's own connection (not through gluetun/VPN), so search
-# engines see the home IP. Ports are bound to the LAN address only.
+# engines see the home IP. Ports bind to BIND_IP (default 127.0.0.1; set your LAN IP in .env to expose).
 services:
   searxng:
     # Moved here from ~/searxng: same image, port, caps and settings.
@@ -8,13 +8,13 @@ services:
     container_name: ${SEARXNG_CONTAINER:-searxng}
     restart: unless-stopped
     ports:
-      - ${BIND_IP:-192.168.8.117}:${SEARXNG_HOST_PORT:-8001}:8001   # SearXNG web UI + JSON API (/search?format=json)
+      - ${BIND_IP:-127.0.0.1}:${SEARXNG_HOST_PORT:-8001}:8001   # SearXNG web UI + JSON API (/search?format=json)
     volumes:
       - ./searxng:/etc/searxng
       - searxng-cache:/var/cache/searxng
     environment:
       - SEARXNG_PORT=8001
-      - SEARXNG_BASE_URL=http://${BIND_IP:-192.168.8.117}:${SEARXNG_HOST_PORT:-8001}/
+      - SEARXNG_BASE_URL=http://${BIND_IP:-127.0.0.1}:${SEARXNG_HOST_PORT:-8001}/
       - SEARXNG_SECRET=${SEARXNG_SECRET:?set SEARXNG_SECRET in .env}
     cap_drop:
       - ALL
@@ -35,7 +35,7 @@ services:
     mem_limit: ${BROWSER_MEM_LIMIT:-3g}
     env_file: config/browser.env
     ports:
-      - ${BIND_IP:-192.168.8.117}:${BROWSER_HOST_PORT:-8004}:3000   # Playwright server (ws), token-protected path
+      - ${BIND_IP:-127.0.0.1}:${BROWSER_HOST_PORT:-8004}:3000   # Playwright server (ws), token-protected path
 
   api:
     build: .
@@ -43,7 +43,7 @@ services:
     restart: unless-stopped
     depends_on: [searxng, browser]
     ports:
-      - ${BIND_IP:-192.168.8.117}:${API_HOST_PORT:-8003}:8003       # REST (/docs) + MCP (/mcp)
+      - ${BIND_IP:-127.0.0.1}:${API_HOST_PORT:-8003}:8003       # REST (/docs) + MCP (/mcp)
     env_file:
       - .env
       - config/browser.env       # SCRAPEGATE_BROWSER_WS=ws://browser:3000/<token>

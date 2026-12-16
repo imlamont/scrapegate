@@ -1,9 +1,8 @@
-"""Scraping API providers: Jina, Firecrawl, ScraperAPI, Scrapfly, Bright Data."""
+"""Scraping API providers: Jina, Firecrawl, ScraperAPI, Scrapfly."""
 
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import quote_plus
 
 from scrapegate.content import convert, looks_blocked, title_of
 from scrapegate.providers.base import (
@@ -221,47 +220,3 @@ class Scrapfly(Provider):
         return RemoteUsage(used=scrape.get("current"), limit=scrape.get("limit"),
                            remaining=scrape.get("remaining"), extra={"subscription": d.get("subscription")})
 
-
-class BrightData(Provider):
-    name = "brightdata"
-    capabilities = {"scrape", "js", "antibot", "search", "news"}
-    key_attr = "brightdata_api_key"
-
-    def supports(self, op: str) -> bool:
-        if op == "search":
-            return super().supports(op) and bool(self.settings.brightdata_serp_zone)
-        if op == "scrape":
-            return super().supports(op) and bool(self.settings.brightdata_zone)
-        return super().supports(op)
-
-    async def _req(self, zone: str, url: str, data_format: str | None = None):
-        body: dict[str, Any] = {"zone": zone, "url": url, "format": "raw"}
-        if data_format:
-            body["data_format"] = data_format
-        return await self._request("POST", "https://api.brightdata.com/request",
-                                   headers={"Authorization": f"Bearer {self.api_key}"}, json=body, timeout=120)
-
-    async def scrape(self, req: ScrapeRequest) -> ScrapeOut:
-        md = req.format == "markdown" and not req.main_content
-        resp = await self._req(self.settings.brightdata_zone or "", str(req.url), "markdown" if md else None)
-        body = resp.text
-        if md:
-            return ScrapeOut(content=body, format="markdown", status_code=resp.status_code)
-        _check_html(body, resp.status_code, "brightdata")
-        return ScrapeOut(content=convert(body, req.format, str(req.url), req.main_content), format=req.format,
-                         status_code=resp.status_code, title=title_of(body), raw={"html": body})
-
-    async def search(self, req: SearchRequest) -> SearchOut:
-        url = f"https://www.google.com/search?q={quote_plus(req.q)}&num={min(req.n, 100)}&brd_json=1"
-        if req.type == "news":
-            url += "&tbm=nws"
-        resp = await self._req(self.settings.brightdata_serp_zone or "", url)
-        data = resp.json()
-        items = data.get("news") or data.get("organic") or []
-        res = [SearchResult(title=r.get("title") or "", url=r.get("link") or r.get("url"),
-                            snippet=(r.get("description") or r.get("snippet") or "").strip(),
-                            published_at=r.get("date"), position=i + 1, raw=r if req.include_raw else None)
-               for i, r in enumerate(items) if r.get("link") or r.get("url")][: req.n]
-        if not res:
-            raise ProviderError("empty", "no results")
-        return SearchOut(results=res, raw=data)

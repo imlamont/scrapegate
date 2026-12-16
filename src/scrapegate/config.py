@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     db_path: Path = Field(Path("data/scrapegate.db"), alias="SCRAPEGATE_DB")
     providers_file: Path = Field(Path("config/providers.yaml"), alias="SCRAPEGATE_PROVIDERS")
     keys_file: Path = Field(Path("config/keys.yaml"), alias="SCRAPEGATE_KEYS")
-    searxng_url: str = Field("http://192.168.8.117:8001", alias="SEARXNG_URL")
+    searxng_url: str = Field("http://localhost:8001", alias="SEARXNG_URL")
     user_agent: str = Field(
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/131.0 Safari/537.36",
@@ -29,9 +29,6 @@ class Settings(BaseSettings):
     # Provider API keys: a provider is enabled only when its key is set.
     exa_api_key: str | None = Field(None, validation_alias=AliasChoices("EXA_API_KEY", "EXA_KEY"))
     scrapfly_api_key: str | None = Field(None, validation_alias=AliasChoices("SCRAPFLY_API_KEY", "SCRAPFLY_KEY"))
-    brightdata_api_key: str | None = Field(None, validation_alias=AliasChoices("BRIGHTDATA_API_KEY", "BRIGHTDATA_KEY"))
-    brightdata_zone: str | None = Field(None, alias="BRIGHTDATA_ZONE")
-    brightdata_serp_zone: str | None = Field(None, alias="BRIGHTDATA_SERP_ZONE")
     tavily_api_key: str | None = Field(None, validation_alias=AliasChoices("TAVILY_API_KEY", "TAVILY_KEY"))
     brave_api_key: str | None = Field(None, validation_alias=AliasChoices("BRAVE_API_KEY", "BRAVE_KEY"))
     serper_api_key: str | None = Field(None, validation_alias=AliasChoices("SERPER_API_KEY", "SERPER_KEY"))
