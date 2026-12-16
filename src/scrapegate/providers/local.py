@@ -11,7 +11,8 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 from scrapegate.netguard import BlockedTarget, check_url
 from scrapegate.content import convert, looks_blocked, needs_js, title_of
 from scrapegate import politeness
-from scrapegate.politeness import host_key, host_limiter, parse_retry_after, robots, robots_mode
+from scrapegate import rudeness
+from scrapegate.politeness import host_key, host_limiter, parse_retry_after, robots
 from scrapegate.providers.base import MapOut, Provider, ProviderError, ScrapeOut
 from scrapegate.schemas import MapRequest, ScrapeRequest
 
@@ -25,22 +26,26 @@ class Local(Provider):
     name = "local"
     capabilities = {"scrape", "map"} | ({"js"} if pool.available else set())
 
-    def _headers(self) -> dict[str, str]:
+    def _ua(self, level: int) -> str:
+        return rudeness.user_agent(level, self.settings.user_agent)
+
+    def _headers(self, level: int = 1) -> dict[str, str]:
         return {
-            "User-Agent": self.settings.user_agent,
+            "User-Agent": self._ua(level),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
         }
 
-    async def _fetch(self, url: str):
-        """GET with manual redirect handling so every hop passes the SSRF guard."""
+    async def _fetch(self, url: str, level: int = 1):
+        """GET with manual redirect handling so every hop passes the SSRF guard. Pacing and UA follow `level`."""
+        interval, conc = rudeness.pacing(level)
         try:
             for _ in range(11):
                 await check_url(url)
                 host = host_key(url)
                 self._check_not_backed_off(host)
-                async with host_limiter.slot(host):
-                    resp = await self.client.get(url, headers=self._headers(), follow_redirects=False)
+                async with host_limiter.slot(host, min_interval=interval, concurrency=conc):
+                    resp = await self.client.get(url, headers=self._headers(level), follow_redirects=False)
                 loc = resp.headers.get("location")
                 if resp.status_code in (301, 302, 303, 307, 308) and loc:
                     url = urljoin(str(resp.url), loc)
@@ -74,7 +79,7 @@ class Local(Provider):
         host_limiter.backoff(host, ra)
         raise ProviderError("target_rate_limited", f"HTTP {status}", status=status, retry_after=ra)
 
-    async def _render(self, url: str) -> tuple[str, int, str]:
+    async def _render(self, url: str, level: int = 1) -> tuple[str, int, str]:
         try:
             await check_url(url)
         except BlockedTarget as e:
@@ -82,8 +87,9 @@ class Local(Provider):
         host = host_key(url)
         self._check_not_backed_off(host)
         try:
-            async with host_limiter.slot(host):
-                html, status, final = await pool.render(url, self.settings.user_agent)
+            interval, conc = rudeness.pacing(level)
+            async with host_limiter.slot(host, min_interval=interval, concurrency=conc):
+                html, status, final = await pool.render(url, self._ua(level))
         except Exception as e:
             raise ProviderError("transient", f"browser: {type(e).__name__}: {str(e)[:200]}") from e
         if self._throttled(status, None, html):  # browser responses carry no headers here: no Retry-After
@@ -109,15 +115,21 @@ class Local(Provider):
 
     async def scrape(self, req: ScrapeRequest) -> ScrapeOut:
         url = str(req.url)
+        level = req.level
+        lvl = rudeness.LEVELS[level]
         if req.antibot:
             raise ProviderError("unsupported", "antibot requested")
-        if robots_mode() == "all" and not await robots.can_fetch(url, self._fetch):
+
+        async def fetch(u: str):
+            return await self._fetch(u, level)
+
+        if lvl.robots_single and not await robots.can_fetch(url, fetch):
             raise ProviderError("robots_disallowed", "disallowed by robots.txt", status=403)
         if req.render_js:
-            if not pool.available:
-                raise ProviderError("unsupported", "JS rendering not available locally")
-            return self._evaluate(req, *await self._render(url))
-        resp = await self._fetch(url)
+            if not pool.available or not lvl.browser:
+                raise ProviderError("unsupported", f"JS rendering not available locally at level {level}")
+            return self._evaluate(req, *await self._render(url, level))
+        resp = await fetch(url)
         if self._throttled(resp.status_code, resp.headers, resp.text):
             host = host_key(url)
             ra = parse_retry_after(resp.headers)
@@ -125,7 +137,7 @@ class Local(Provider):
             if ra > 5:
                 self._give_up_throttled(host, resp.status_code, ra)
             await politeness.sleep(ra)
-            resp = await self._fetch(url)
+            resp = await fetch(url)
             if self._throttled(resp.status_code, resp.headers, resp.text):
                 ra2 = parse_retry_after(resp.headers)
                 self._give_up_throttled(host, resp.status_code, 30.0 if ra2 is None else ra2)
@@ -139,10 +151,10 @@ class Local(Provider):
             return self._evaluate(req, resp.text, status, final)
         except ProviderError as e:
             # Plain fetch hit a JS shell or a bot wall: retry once in the real browser (still tier 0, free).
-            if e.kind not in ("empty", "blocked") or not pool.available:
+            if e.kind not in ("empty", "blocked") or not pool.available or not lvl.browser:
                 raise
             try:
-                out = self._evaluate(req, *await self._render(url))
+                out = self._evaluate(req, *await self._render(url, level))
             except ProviderError as e2:
                 if e2.kind not in ("empty", "blocked"):
                     raise e from e2  # browser itself failed: keep the original signal for escalation
@@ -153,6 +165,7 @@ class Local(Provider):
 
     async def map(self, req: MapRequest) -> MapOut:
         start = str(req.url)
+        level = req.level
         parsed = urlparse(start)
         root = f"{parsed.scheme}://{parsed.netloc}"
         host = parsed.netloc.removeprefix("www.")
@@ -168,7 +181,7 @@ class Local(Provider):
 
         sitemaps: list[str] = []
         try:
-            r = await self._fetch(f"{root}/robots.txt")
+            r = await self._fetch(f"{root}/robots.txt", level)
             if r.status_code == 200:
                 sitemaps += [m.strip() for m in re.findall(r"(?im)^sitemap:\s*(\S+)", r.text)]
         except ProviderError:
@@ -181,7 +194,7 @@ class Local(Provider):
                 continue
             seen_maps.add(sm)
             try:
-                r = await self._fetch(sm)
+                r = await self._fetch(sm, level)
             except ProviderError:
                 continue
             if r.status_code != 200 or "<" not in r.text[:200]:
@@ -195,7 +208,7 @@ class Local(Provider):
             await asyncio.sleep(0)
         # links from the start page itself
         try:
-            r = await self._fetch(start)
+            r = await self._fetch(start, level)
             if r.status_code < 400:
                 for a in HTMLParser(r.text).css("a[href]"):
                     add(urljoin(str(r.url), a.attributes.get("href") or ""))

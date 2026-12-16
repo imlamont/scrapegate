@@ -1,4 +1,4 @@
-"""SQLite persistence: usage ledger, response cache, domain hints, request log, crawl jobs."""
+"""SQLite persistence: usage ledger, response cache, domain levels, request log, crawl jobs."""
 
 from __future__ import annotations
 
@@ -27,9 +27,9 @@ CREATE TABLE IF NOT EXISTS cache (
     expires REAL NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS domain_hint (
+CREATE TABLE IF NOT EXISTS domain_level (
     domain TEXT PRIMARY KEY,
-    provider TEXT NOT NULL,
+    level INTEGER NOT NULL,
     ts REAL NOT NULL
 );
 
@@ -156,18 +156,18 @@ class DB:
         await self.c.execute("DELETE FROM cache WHERE expires<?", (time.time(),))
         await self.c.commit()
 
-    # ---- domain hints ----
-    async def hint_get(self, domain: str, max_age: float = 7 * 86400) -> str | None:
-        cur = await self.c.execute("SELECT provider, ts FROM domain_hint WHERE domain=?", (domain,))
+    # ---- domain rudeness level memory ----
+    async def level_get(self, domain: str, max_age: float = 7 * 86400) -> int | None:
+        cur = await self.c.execute("SELECT level, ts FROM domain_level WHERE domain=?", (domain,))
         row = await cur.fetchone()
         if row and row["ts"] > time.time() - max_age:
-            return row["provider"]
+            return int(row["level"])
         return None
 
-    async def hint_set(self, domain: str, provider: str) -> None:
+    async def level_set(self, domain: str, level: int) -> None:
         await self.c.execute(
-            "INSERT OR REPLACE INTO domain_hint(domain,provider,ts) VALUES(?,?,?)",
-            (domain, provider, time.time()),
+            "INSERT OR REPLACE INTO domain_level(domain,level,ts) VALUES(?,?,?)",
+            (domain, level, time.time()),
         )
         await self.c.commit()
 

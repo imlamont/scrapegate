@@ -15,7 +15,8 @@ PROVIDERS = yaml.safe_load(open("config/providers.yaml"))
 
 
 def make_settings(**keys) -> Settings:
-    return Settings(SEARXNG_URL="http://searxng.test", **{k.upper(): v for k, v in keys.items()})
+    # _env_file=None: tests must not pick up real provider keys from a developer's .env
+    return Settings(_env_file=None, SEARXNG_URL="http://searxng.test", **{k.upper(): v for k, v in keys.items()})
 
 
 @pytest_asyncio.fixture
@@ -64,7 +65,6 @@ def _politeness_reset(monkeypatch):
     from scrapegate.providers import base
 
     monkeypatch.setenv("SCRAPEGATE_HOST_INTERVAL", "0")
-    monkeypatch.delenv("SCRAPEGATE_ROBOTS", raising=False)
     monkeypatch.delenv("SCRAPEGATE_CRAWL_DELAY", raising=False)
     politeness.host_limiter.reset()
     politeness.robots.reset()

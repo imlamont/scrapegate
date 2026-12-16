@@ -17,15 +17,16 @@ import httpx
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from scrapegate.content import convert
-from scrapegate.config import POLICIES, Policy, ProvidersFile, Settings
+from scrapegate.config import Policy, ProvidersFile, Settings
 from scrapegate.db import DB
-from scrapegate import politeness
+from scrapegate import politeness, rudeness
 from scrapegate.netguard import BlockedTarget, check_url
-from scrapegate.politeness import backoff_delay, robots
+from scrapegate.politeness import backoff_delay, host_key, robots
 from scrapegate.providers import Provider, ProviderError
 from scrapegate.router.engine import Outcome, Router, RoutingError
+from scrapegate.rudeness import LEVELS
 from scrapegate.schemas import (
-    CrawlJob, CrawlPage, CrawlRequest, MapRequest, MapResponse, Meta, ScrapeRequest, ScrapeResponse,
+    Attempt, CrawlJob, CrawlPage, CrawlRequest, MapRequest, MapResponse, Meta, ScrapeRequest, ScrapeResponse,
     SearchRequest, SearchResponse,
 )
 
@@ -53,6 +54,7 @@ class Service:
         self.db = db
         self.client = client
         self.router = Router(settings, pconf, db, client)
+        rudeness.configure(pconf.rudeness)
         self._tasks: set[asyncio.Task] = set()
 
     # ---------- helpers ----------
@@ -66,6 +68,67 @@ class Service:
     def _meta(self, out: Outcome, t0: float) -> Meta:
         return Meta(provider=out.provider, credits_used=out.credits, cached=False,
                     latency_ms=int((time.monotonic() - t0) * 1000), attempts=out.attempts)
+
+    @staticmethod
+    def _top_level(requested: int | None, policy: Policy) -> int:
+        """The highest level this request may use: the request's value, else the key's default."""
+        top = requested if requested is not None else min(policy.rudeness_default, policy.rudeness_max)
+        if top > policy.rudeness_max:
+            raise RoutingError(403, f"rudeness {top} exceeds this API key's max ({policy.rudeness_max})", [])
+        return top
+
+    async def _scrape_level(self, req: ScrapeRequest, policy: Policy, level: int, needs: set[str]) -> Outcome:
+        """One rung of the ladder: run the router restricted to what `level` allows."""
+        lvl = LEVELS[level]
+        lreq = req.model_copy(update={"level": level})
+        only: set[str] | None = None
+        stop_on: set[str] = set()
+        if req.provider:  # explicit provider: no ladder restrictions
+            pass
+        elif lvl.providers == "local":
+            only = {"local"}
+        elif lvl.providers == "free":
+            only = {n for n, p in self.router.providers.items() if "antibot" not in p.capabilities}
+            lreq = lreq.model_copy(update={"antibot": False})
+            needs = needs - {"antibot"}
+        else:
+            lreq = lreq.model_copy(update={"antibot": True, "render_js": True})
+            needs = needs | {"antibot"}
+        if lvl.on_challenge == "stop" and not req.provider:
+            stop_on = {"blocked"}
+        return await self.router.execute(
+            "scrape", lreq, policy, lambda p, r: p.scrape(r), needs=needs, explicit=req.provider,
+            max_credits=req.max_credits, escalate=_scrape_escalate, better=lambda a, b: len(a.content) > len(b.content),
+            only=only, stop_on=stop_on, honor_target_limits=lvl.honor_target_429)
+
+    @staticmethod
+    def _tag(attempts: list[Attempt], level: int) -> list[Attempt]:
+        for a in attempts:
+            if a.level is None:
+                a.level = level
+        return attempts
+
+    @staticmethod
+    def _fail(e: RoutingError, attempts: list[Attempt], top: int, policy: Policy,
+              remembered: int | None) -> RoutingError:
+        """Final error for a scrape that could not climb any further, with a hint about what might work."""
+        hints: list[str] = []
+        needed: int | None = None
+        if e.kind == "blocked" and top < 3:
+            hints.append(f"blocked at level {top}, site may need level {top + 1} (your max is {policy.rudeness_max})")
+            needed = top + 1
+        elif e.kind == "target_rate_limited" and top < 3:
+            hints.append(f"level 3 would push through target rate limits (your max is {policy.rudeness_max})")
+            needed = 3
+        elif e.kind == "robots_disallowed" and top < 3:
+            hints.append(f"single scrapes ignore robots.txt from level 1 (your max is {policy.rudeness_max})")
+            needed = 1
+        if remembered is not None and remembered > top:
+            hints.append(f"site needed level {remembered} last time")
+            needed = remembered
+        msg = e.message + "".join(f"; {h}" for h in hints)
+        return RoutingError(403 if e.kind == "blocked" else e.status, msg, attempts, e.resets, e.retry_after,
+                            kind=e.kind, rudeness={"used_max": top, "needed": needed})
 
     # ---------- search ----------
     async def search(self, req: SearchRequest, policy: Policy, key_name: str | None = None) -> SearchResponse:
@@ -100,40 +163,80 @@ class Service:
             await check_url(str(req.url))
         except BlockedTarget as e:
             raise RoutingError(400, str(e), []) from e
+        top = self._top_level(req.rudeness, policy)
         t0 = time.monotonic()
         ck = _cache_key("scrape", req.model_dump(include={"url", "format", "render_js", "antibot", "main_content",
                                                            "provider"}))
         if not req.fresh and (hit := await self.db.cache_get(ck)):
             resp = ScrapeResponse.model_validate(hit)
-            resp.meta = Meta(provider=resp.meta.provider, cached=True, latency_ms=int((time.monotonic() - t0) * 1000))
+            resp.meta = Meta(provider=resp.meta.provider, cached=True, latency_ms=int((time.monotonic() - t0) * 1000),
+                             rudeness_used=resp.meta.rudeness_used, rudeness_max=top)
             if not req.include_raw:
                 resp.raw = None
             await self._log(key_name, "scrape", resp.meta, True)
             return resp
         needs = {"scrape"} | ({"js"} if req.render_js else set()) | ({"antibot"} if req.antibot else set())
-        domain = urlparse(str(req.url)).netloc.lower()
-        start_after = None
-        if not req.provider and (hint := await self.db.hint_get(domain)):
-            name, _, flags = hint.partition(":")
-            start_after = (name, req.model_copy(update={"render_js": req.render_js or "js" in flags,
-                                                        "antibot": req.antibot or "antibot" in flags}))
-        try:
-            out = await self.router.execute(
-                "scrape", req, policy, lambda p, r: p.scrape(r), needs=needs, explicit=req.provider,
-                max_credits=req.max_credits, escalate=_scrape_escalate, start_after=start_after,
-                better=lambda a, b: len(a.content) > len(b.content),
-            )
-        except RoutingError as e:
-            await self._log(key_name, "scrape", Meta(attempts=e.attempts), False, e.message)
-            raise
-        v = out.value
+        domain = host_key(str(req.url))
+        remembered = await self.db.level_get(domain, rudeness.memory_seconds())
+        start = min(remembered or 0, top)
+        if req.antibot:  # the caller insists on anti-bot handling: nothing below level 2 can provide it
+            if top < 2:
+                raise RoutingError(403, f"antibot needs rudeness level 2 or higher (your max is {policy.rudeness_max})",
+                                   [], rudeness={"used_max": top, "needed": 2})
+            start = max(start, 2)
+        if req.provider:  # explicit provider: a single pass, no climbing
+            start = top
+        attempts: list[Attempt] = []
+        best: Outcome | None = None
+        best_level = start
+        last: RoutingError | None = None
+        level = start
+        out: Outcome | None = None
+        while level <= top:
+            try:
+                res = await self._scrape_level(req, policy, level, needs)
+            except RoutingError as e:
+                attempts += self._tag(e.attempts, level)
+                if e.kind == "target_rate_limited" and level < 3 and top == 3:
+                    last, level = e, 3  # the site is throttling us: only level 3 pushes through
+                    continue
+                if e.kind == "robots_disallowed" and level < top:
+                    last, level = e, level + 1  # the next level does not consult robots.txt for single scrapes
+                    continue
+                if e.kind in ("target_rate_limited", "robots_disallowed") or not (
+                        e.kind == "blocked" or e.status in (502, 503)):
+                    err = self._fail(e, attempts, top, policy, remembered)
+                    await self._log(key_name, "scrape", Meta(attempts=attempts), False, err.message)
+                    raise err from e
+                if e.kind != "unavailable" or last is None:  # "no provider at this level" is not informative
+                    last = e
+                level += 1
+                continue
+            attempts += self._tag(res.attempts, level)
+            if res.partial:
+                if best is None or len(res.value.content) > len(best.value.content):
+                    best, best_level = res, level
+                level += 1
+                continue
+            out = res
+            break
+        if out is None and best is None:
+            assert last is not None
+            err = self._fail(last, attempts, top, policy, remembered)
+            await self._log(key_name, "scrape", Meta(attempts=attempts), False, err.message)
+            raise err from last
+        final = out or best
+        assert final is not None
+        final.attempts = attempts
+        meta = self._meta(final, t0)
+        meta.rudeness_used, meta.rudeness_max = (best_level if out is None else level), top
+        v = final.value
         resp = ScrapeResponse(url=str(req.url), final_url=v.final_url, status_code=v.status_code, title=v.title,
-                              format=req.format, content=v.content, meta=self._meta(out, t0),
+                              format=req.format, content=v.content, meta=meta,
                               raw=v.raw if req.include_raw and isinstance(v.raw, dict) else None)
-        if not out.partial:
-            flags = ",".join(f for f in ("js" if out.request.render_js else "",
-                                         "antibot" if out.request.antibot else "") if f)
-            await self.db.hint_set(domain, f"{out.provider}:{flags}")
+        if out is not None:
+            if not req.provider:
+                await self.db.level_set(domain, level)
             cached = resp.model_dump()
             cached["raw"] = None  # raw HTML can be large; not cached
             await self.db.cache_set(ck, cached, self.pconf.cache_ttl.get("scrape", 86400))
@@ -146,6 +249,7 @@ class Service:
             await check_url(str(req.url))
         except BlockedTarget as e:
             raise RoutingError(400, str(e), []) from e
+        req = req.model_copy(update={"level": self._top_level(req.rudeness, policy)})
         t0 = time.monotonic()
         ck = _cache_key("map", req.model_dump(include={"url", "limit", "provider"}))
         if not req.fresh and (hit := await self.db.cache_get(ck)):
@@ -168,6 +272,7 @@ class Service:
             await check_url(str(req.url))
         except BlockedTarget as e:
             raise RoutingError(400, str(e), []) from e
+        req = req.model_copy(update={"rudeness": self._top_level(req.rudeness, policy)})
         job = CrawlJob(id=uuid.uuid4().hex[:16], status="queued", url=str(req.url), limit=req.limit,
                        provider=req.provider or "local")
         if req.provider and req.provider != "local":
@@ -187,16 +292,23 @@ class Service:
         return CrawlJob.model_validate(data) if data else None
 
     async def _crawl_local(self, job: CrawlJob, req: CrawlRequest, policy: Policy, key_name: str | None) -> None:
-        page_policy = policy if req.allow_paid else POLICIES["free"]
+        level = req.rudeness if req.rudeness is not None else self._top_level(None, policy)
+        lvl = LEVELS[level]
+        # Keep the key's rudeness limits; allow_paid only controls whether pages may use paid providers.
+        page_policy = policy if req.allow_paid else policy.model_copy(update={"max_tier": 0})
         inc = [re.compile(x) for x in req.include]
         exc = [re.compile(x) for x in req.exclude]
         host = urlparse(str(req.url)).netloc.removeprefix("www.")
         queue: deque[tuple[str, int]] = deque([(str(req.url), 0)])
         seen = {str(req.url)}
         job.status = "running"
-        use_robots = politeness.robots_mode() != "off"
-        fetch = self.router.providers["local"]._fetch
-        delay = politeness.crawl_delay_floor()
+        use_robots = lvl.robots_crawl
+        local = self.router.providers["local"]
+
+        async def fetch(u: str):
+            return await local._fetch(u, level)
+
+        delay = max(politeness.crawl_delay_floor(), rudeness.pacing(level)[0])
         consecutive_429 = 0
         try:
             if use_robots:
@@ -215,7 +327,8 @@ class Service:
                     attempt = 0
                     while True:
                         try:
-                            r = await self.scrape(ScrapeRequest(url=url, format="html"), page_policy, key_name)
+                            r = await self.scrape(ScrapeRequest(url=url, format="html", rudeness=level), page_policy,
+                                                  key_name)
                             break
                         except RoutingError as e:
                             if e.status != 429 or attempt >= 2:

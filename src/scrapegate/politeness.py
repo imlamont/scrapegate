@@ -39,12 +39,6 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def robots_mode() -> str:
-    """'crawl' (default: only the crawler obeys robots.txt) | 'all' | 'off'."""
-    mode = os.environ.get("SCRAPEGATE_ROBOTS", "crawl").strip().lower()
-    return mode if mode in ("crawl", "all", "off") else "crawl"
-
-
 def crawl_delay_floor() -> float:
     return max(0.0, _env_float("SCRAPEGATE_CRAWL_DELAY", 1.0))
 
@@ -118,21 +112,22 @@ class HostLimiter:
     def reset(self) -> None:
         self.interval = max(0.0, _env_float("SCRAPEGATE_HOST_INTERVAL", 1.0))
         self.concurrency = max(1, _env_int("SCRAPEGATE_HOST_CONCURRENCY", 2))
-        self._sems: dict[str, asyncio.Semaphore] = {}
+        self._sems: dict[tuple[str, int], asyncio.Semaphore] = {}
         self._next_ok: dict[str, float] = {}  # earliest next request start (monotonic)
         self._blocked_until: dict[str, float] = {}
 
-    def _sem(self, host: str) -> asyncio.Semaphore:
-        sem = self._sems.get(host)
+    def _sem(self, host: str, concurrency: int) -> asyncio.Semaphore:
+        sem = self._sems.get((host, concurrency))
         if sem is None:
-            sem = self._sems[host] = asyncio.Semaphore(self.concurrency)
+            sem = self._sems[(host, concurrency)] = asyncio.Semaphore(concurrency)
         return sem
 
     @contextlib.asynccontextmanager
-    async def slot(self, host: str, min_interval: float | None = None) -> AsyncIterator[None]:
+    async def slot(self, host: str, min_interval: float | None = None,
+                   concurrency: int | None = None) -> AsyncIterator[None]:
         host = host_key(host)
         interval = self.interval if min_interval is None else min_interval
-        async with self._sem(host):
+        async with self._sem(host, max(1, concurrency) if concurrency else self.concurrency):
             # Reserve our start time synchronously (no await between read and write) so waiters queue up.
             now = time.monotonic()
             start = max(now, self._next_ok.get(host, 0.0))

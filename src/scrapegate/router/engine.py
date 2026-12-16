@@ -27,13 +27,15 @@ class RoutingError(Exception):
     """No provider could serve the request."""
 
     def __init__(self, status: int, message: str, attempts: list[Attempt], resets: dict[str, str] | None = None,
-                 retry_after: float | None = None):
+                 retry_after: float | None = None, kind: str | None = None, rudeness: dict | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
         self.attempts = attempts
         self.resets = resets or {}
         self.retry_after = retry_after
+        self.kind = kind  # why the request failed (a ProviderError kind, or "unavailable"); None for caps/limits
+        self.rudeness = rudeness  # {"used_max": level tried up to, "needed": level that may be needed}
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"error": self.message, "attempts": [a.model_dump() for a in self.attempts]}
@@ -41,6 +43,8 @@ class RoutingError(Exception):
             d["resets"] = self.resets
         if self.retry_after is not None:
             d["retry_after"] = math.ceil(self.retry_after)
+        if self.rudeness is not None:
+            d["rudeness"] = self.rudeness
         return d
 
 
@@ -115,24 +119,26 @@ class Router:
         explicit: str | None = None,
         max_credits: float | None = None,
         escalate: Callable[[Any, list[ProviderError], Provider], Any] | None = None,
-        start_after: tuple[str, Any] | None = None,
         better: Callable[[Any, Any], bool] | None = None,
+        only: set[str] | None = None,
+        stop_on: set[str] = frozenset(),
+        honor_target_limits: bool = True,
     ) -> Outcome:
         """Try candidates in order until one succeeds.
 
         escalate(req, errors_so_far, next_provider) may return an upgraded request (e.g. render_js/antibot)
-        for later providers after a block. start_after=(provider, req) applies a remembered domain hint.
+        for later providers after a block.
+        only restricts candidates to those names. stop_on lists provider error kinds that end the whole attempt
+        chain at once (RoutingError carrying that kind). honor_target_limits=False lets target_rate_limited and
+        robots_disallowed fall through to the next candidate instead of raising.
         """
-        cands = await self.ordered(op, self.candidates(op, policy, needs, explicit))
+        cands = self.candidates(op, policy, needs, explicit)
+        if only is not None:
+            cands = [p for p in cands if p.name in only]
+        cands = await self.ordered(op, cands)
         if not cands:
             raise RoutingError(503, f"no enabled provider supports {op} under policy '{policy.name}'"
-                               + (f" with {sorted(needs)}" if needs else ""), [])
-        if start_after and not explicit:
-            hinted, hinted_req = start_after
-            names = [p.name for p in cands]
-            if hinted in names:
-                cands = cands[names.index(hinted):]
-                req = hinted_req
+                               + (f" with {sorted(needs)}" if needs else ""), [], kind="unavailable")
 
         attempts: list[Attempt] = []
         partial: Outcome | None = None
@@ -171,12 +177,18 @@ class Router:
                             raise RoutingError(400, e.message, attempts) from e
                         if e.kind == "bad_request" and e.status in (404, 410):
                             raise RoutingError(404, f"target not found (HTTP {e.status})", attempts) from e
-                        if e.kind == "target_rate_limited":
+                        if e.kind == "target_rate_limited" and honor_target_limits:
                             raise RoutingError(
                                 429, f"target site is rate limiting requests; retry after {int(e.retry_after or 0)}s",
-                                attempts, retry_after=e.retry_after) from e
-                        if e.kind == "robots_disallowed":
-                            raise RoutingError(403, "disallowed by robots.txt", attempts) from e
+                                attempts, retry_after=e.retry_after, kind=e.kind) from e
+                        if e.kind == "robots_disallowed" and honor_target_limits:
+                            raise RoutingError(403, "disallowed by robots.txt", attempts, kind=e.kind) from e
+                        if e.kind in stop_on:
+                            if partial is not None:
+                                partial.attempts = attempts
+                                return partial
+                            raise RoutingError(403 if e.kind == "blocked" else 502, f"{p.name} failed: {e}",
+                                               attempts, kind=e.kind) from e
                         errors.append(e)
                         continue
                     except Exception as e:  # adapter bug or unexpected payload: treat as transient
@@ -219,7 +231,10 @@ class Router:
         msg = "all providers failed"
         if policy.max_tier == 0:
             msg += " (this API key is limited to free, unlimited sources)"
-        raise RoutingError(502, msg, attempts)
+        kinds = [e.kind for e in errors]
+        kind = next((k for k in ("blocked", "empty", "target_rate_limited", "transient") if k in kinds),
+                    kinds[-1] if kinds else "transient")
+        raise RoutingError(502, msg, attempts, kind=kind)
 
     def status_cooldowns(self) -> dict[str, dict[str, Any]]:
         now = time.time()

@@ -236,14 +236,13 @@ async def test_crawl_stops_after_three_429(make_service):
 
 
 @respx.mock
-async def test_single_scrape_robots_all(make_service, monkeypatch):
-    monkeypatch.setenv("SCRAPEGATE_ROBOTS", "all")
+async def test_single_scrape_robots_level0(make_service):
     svc = await make_service(scrapfly_api_key="k")
     respx.get("https://site.test/robots.txt").respond(text=ROBOTS)
     page = respx.get("https://site.test/private/y").respond(html=ARTICLE)
     sf = respx.get(url__startswith="https://api.scrapfly.io/scrape")
     with pytest.raises(RoutingError) as ei:
-        await svc.scrape(ScrapeRequest(url="https://site.test/private/y"), FULL)
+        await svc.scrape(ScrapeRequest(url="https://site.test/private/y", rudeness=0), FULL)
     assert ei.value.status == 403 and not page.called and not sf.called
 
 

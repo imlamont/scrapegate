@@ -4,7 +4,7 @@ A self-hosted gateway that puts all the **free tiers** of search and scraping AP
 
 - **Cheapest source first.** It tries SearXNG and a direct fetch from this host before spending any provider credits. Paid-tier providers are used only when the free sources fail.
 - **Hard spend stop.** Each provider has a cap set at or below its free allowance. scrapegate never sends a request that would push usage past the cap. When every provider is capped, you get a `429` with the reset dates.
-- **Automatic fallback.** If a site blocks the request, scrapegate retries with JS rendering and anti-bot options on the next provider. It remembers per domain which tier worked and starts there next time.
+- **Automatic fallback.** If a site blocks the request, scrapegate retries with JS rendering and anti-bot options on the next provider. It remembers per domain which rudeness level worked and starts there next time.
 - **Per-key policies.** A `full` key can use every provider. A `free` key can use only the unlimited sources (SearXNG and the direct fetch). LiteLLM uses a `free` key.
 
 ```
@@ -58,9 +58,9 @@ async with async_playwright() as p:
 | Endpoint | Notes |
 |---|---|
 | `GET/POST /search?q=&n=&type=web\|news&mode=auto\|neural` | SearXNG first. `mode=neural` goes to Exa. |
-| `GET/POST /scrape?url=&format=markdown\|html\|text&render_js=&antibot=&main_content=` | local → jina → firecrawl/scraperapi/tavily/exa → scrapfly |
-| `POST /map {url, limit}` | sitemaps and on-page links, then Firecrawl |
-| `POST /crawl {url, limit, max_depth, include, exclude, allow_paid, provider}` and `GET /crawl/{id}` | Background job. The local crawler uses free sources only unless `allow_paid` is set. `provider: "firecrawl"` uses Firecrawl's crawler instead. |
+| `GET/POST /scrape?url=&format=markdown\|html\|text&render_js=&antibot=&main_content=&rudeness=` | local → jina → firecrawl/scraperapi/tavily/exa → scrapfly |
+| `POST /map {url, limit, rudeness}` | sitemaps and on-page links, then Firecrawl |
+| `POST /crawl {url, limit, max_depth, include, exclude, allow_paid, provider, rudeness}` and `GET /crawl/{id}` | Background job. The local crawler uses free sources only unless `allow_paid` is set. `provider: "firecrawl"` uses Firecrawl's crawler instead. |
 | `GET /usage[?refresh=true]` | Per-provider used, cap and reset date. `refresh` pulls provider-reported usage. |
 | `GET /providers` | What's enabled and what your key is allowed to use |
 | `POST /extract` | Planned (returns 501) |
@@ -77,22 +77,40 @@ claude mcp add --transport http scrapegate http://<host>:8003/mcp --header "X-AP
 
 ## Politeness and rate limits
 
-- **Per-host pacing**: direct fetches to target sites (local fetch, browser renders, crawler) are spaced by
-  `SCRAPEGATE_HOST_INTERVAL` (default 1s between request starts) with at most `SCRAPEGATE_HOST_CONCURRENCY` (default 2)
-  in flight per host.
-- **Target rate limits are never escalated**: if a site answers 429 (or 503 with `Retry-After`) and it is not a bot
-  challenge page, scrapegate stops, backs off that host, and returns 429 with `Retry-After`. It does not retry through
-  paid proxies or scraping APIs. Short waits (5s or less) are honored with one retry.
+- **Per-host pacing**: direct fetches to target sites (local fetch, browser renders, crawler) are spaced per
+  [rudeness level](#rudeness-levels) (3s, 1s, 1s, 0.25s between request starts; 1, 2, 2, 4 in flight per host),
+  configurable under `rudeness:` in `config/providers.yaml`. `SCRAPEGATE_HOST_INTERVAL` and
+  `SCRAPEGATE_HOST_CONCURRENCY` override the values for every level.
+- **Target rate limits**: if a site answers 429 (or 503 with `Retry-After`) and it is not a bot challenge page,
+  scrapegate backs off that host and returns 429 with `Retry-After`. It does not retry through paid proxies or
+  scraping APIs, except at level 3 (see below). Short waits (5s or less) are honored with one retry.
 - **`Retry-After` is honored** for both targets and provider APIs (also `X-RateLimit-Reset`); provider cooldowns use it
   instead of the fixed default, and REST responses carry a `Retry-After` header when we know the wait.
 - **Retry policy**: connection errors and HTTP 502/503/504 are retried (max 2, exponential backoff with jitter); a 429
   with a short `Retry-After` is retried once. Timeouts are never retried, to avoid double charges.
-- **robots.txt**: `SCRAPEGATE_ROBOTS=crawl` (default) makes the crawler obey it (disallowed URLs are skipped and
-  counted in `skipped_robots`, `Crawl-delay` is honored); `all` also applies it to single scrapes (403, no escalation);
-  `off` disables it. `SCRAPEGATE_ROBOTS_UA` sets the matched token (default `scrapegate`) and `SCRAPEGATE_CRAWL_DELAY`
-  the minimum delay between crawled pages (default 1s). A crawl stops early after repeated 429s.
+- **robots.txt** is decided by the rudeness level: crawls obey it at levels 0-2 (disallowed URLs are skipped and
+  counted in `skipped_robots`, `Crawl-delay` is honored) and single scrapes obey it at level 0 only. Level 3 ignores
+  it. `SCRAPEGATE_ROBOTS_UA` sets the matched token (default `scrapegate`) and `SCRAPEGATE_CRAWL_DELAY` the minimum
+  delay between crawled pages (default 1s; the level's host interval is a floor too). A crawl stops early after
+  repeated 429s.
 - **Per-provider limits**: `rate_limit: {rps, burst, concurrency}` in `config/providers.yaml` throttles calls client
   side; a provider that stays busy for 10s is skipped for that request.
+
+## Rudeness levels
+Scrapes, maps and crawls climb a ladder of increasingly assertive techniques, up to the level you allow. Search is not affected.
+
+| Level | Name | What it does |
+|---|---|---|
+| 0 | polite | Direct fetch only, with an honest User-Agent (`SCRAPEGATE_POLITE_UA`, default `scrapegate/<version> (+repo URL)`), no browser. Obeys robots.txt. Stops at bot challenges and rate limits. |
+| 1 | standard | Browser User-Agent. Direct fetch, then a local browser re-render for JS pages, then non-anti-bot providers (Jina, Firecrawl, ...) after a thin or transient result. Single scrapes skip robots.txt (crawls still obey it). A bot challenge ends this level. |
+| 2 | assertive | Anti-bot providers (Scrapfly, ScraperAPI) with JS rendering. Skips local fetching, which cannot beat challenges. |
+| 3 | rude | Like 2, but also ignores robots.txt for crawls and pushes through target 429s by escalating to proxy providers instead of stopping. Use it responsibly. |
+
+- **Choosing a level**: `rudeness=N` on `/scrape`, `/map`, `/crawl` and the MCP tools `scrape_url`, `map_site`, `crawl_site` is the highest level to try. Without it, the key's default is used. A request above the key's max gets a 403. Built-in keys: `full` defaults to 2 and may use 3, `free` defaults to 1 and is capped at 1. Override per key in `config/keys.yaml` (`rudeness_default`, `rudeness_max`) or with `scripts/genkey.py <name> full --rudeness-default 1 --rudeness-max 2`.
+- **Climbing**: a request starts at the level remembered for the domain (or 0) and moves up on a bot challenge, empty page or transient failure until it succeeds or hits its max. A robots.txt refusal at level 0 climbs to level 1, which does not check it for single scrapes. A target 429 stops the request with `Retry-After`, unless the max is 3. If it fails, the error says what level might work, for example `blocked at level 1, site may need level 2 (your max is 1)`.
+- **Memory**: the level that succeeded is remembered per domain for 7 days (`memory_days`), then the domain starts at 0 again. A success at a lower level overwrites it. If the remembered level is above your max, one attempt is made at your max and the error says `site needed level N last time`. `meta.rudeness_used` and `meta.rudeness_max` report the result, and each `meta.attempts` entry carries its `level`.
+- **Crawls**: every page uses the crawl's level. Levels 2 and 3 need paid anti-bot providers, so with `allow_paid=false` a crawl effectively tops out at level 1.
+- **Never crossed at any level**: the SSRF guard, provider spend caps, logged-in or credential use, and CAPTCHA solving beyond whatever a provider does by itself.
 
 ## Spend guard details
 - Caps, tiers, ranks and per-call costs live in `config/providers.yaml`. **Check each provider's dashboard and set `monthly_cap` at or below the free allowance.** Set `reset_day` to the day the provider's billing cycle resets.

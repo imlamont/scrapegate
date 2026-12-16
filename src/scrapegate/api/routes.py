@@ -60,9 +60,11 @@ async def scrape_get(
     s: Svc, c: Caller, url: str, format: Literal["markdown", "html", "text"] = "markdown",
     render_js: bool = False, antibot: bool = False, main_content: bool = True, provider: str | None = None,
     fresh: bool = False, include_raw: bool = False, max_credits: float | None = None,
+    rudeness: int | None = Query(None, ge=0, le=3, description="0 polite .. 3 rude; default from your API key"),
 ) -> ScrapeResponse:
     req = ScrapeRequest(url=url, format=format, render_js=render_js, antibot=antibot, main_content=main_content,
-                        provider=provider, fresh=fresh, include_raw=include_raw, max_credits=max_credits)
+                        provider=provider, fresh=fresh, include_raw=include_raw, max_credits=max_credits,
+                        rudeness=rudeness)
     return await s.scrape(req, c[1], c[0])
 
 
@@ -101,6 +103,8 @@ async def providers(s: Svc, c: Caller) -> dict[str, Any]:
     policy = c[1]
     return {
         "policy": policy.model_dump(),
+        "rudeness_default": policy.rudeness_default,
+        "rudeness_max": policy.rudeness_max,
         "providers": {
             n: {"enabled": p.enabled, "tier": p.tier, "allowed_for_key": s.router.permitted(p, policy),
                 "ops": sorted(op for op in p.config.ops if p.supports(op)),
