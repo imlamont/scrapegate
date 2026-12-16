@@ -125,7 +125,7 @@ class Firecrawl(Provider):
         d = resp.json().get("data") or {}
         remaining = d.get("remainingCredits", d.get("remaining_credits"))
         limit = d.get("planCredits", d.get("plan_credits"))
-        used = (limit - remaining) if (limit is not None and remaining is not None) else None
+        used = max(0, limit - remaining) if (limit is not None and remaining is not None) else None  # bonus credits
         return RemoteUsage(used=used, limit=limit, remaining=remaining, extra=d)
 
 

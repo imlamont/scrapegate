@@ -51,7 +51,8 @@ def needs_js(html: str, extracted: str) -> bool:
     if len(extracted) >= 300:
         return False
     low = html[:30000].lower()
-    return any(m in low for m in JS_SHELL_MARKERS) or low.count("<script") >= 5 or len(extracted) < 100
+    # Thin page that ships scripts: probably client-rendered. Re-rendering is free (tier-0 browser).
+    return any(m in low for m in JS_SHELL_MARKERS) or "<script" in low or len(extracted) < 100
 
 
 def convert(html: str, fmt: str, url: str | None = None, main_content: bool = True) -> str:

@@ -15,6 +15,7 @@ A self-hosted gateway that puts all the **free tiers** of search and scraping AP
                  │   (SQLite)  fallback   scrapfly, brightdata          │
                  │                        tier 2: serper (one-time)     │
  SearXNG :8001 ◄─┤ searxng container                                    │
+ Playwright :8004┤ browser container (shared; JS rendering)            │
                  └──────────────────────────────────────────────────────┘
 ```
 
@@ -32,8 +33,21 @@ docker compose up -d --build
 | `http://192.168.8.117:8003/docs` | REST API docs (Swagger) |
 | `http://192.168.8.117:8003/mcp` | MCP over streamable HTTP |
 | `http://192.168.8.117:8001` | SearXNG UI and JSON API (`/search?format=json`), unchanged from the old setup |
+| `ws://192.168.8.117:8004/<PLAYWRIGHT_TOKEN>` | Shared Playwright server (see below) |
 
 Auth: send `X-API-Key: <key>` or `Authorization: Bearer <key>`. Only `/health` and `/docs` are open.
+
+## Shared browser (Playwright server)
+The `browser` service runs `playwright run-server` (headless Chromium/Firefox/WebKit, v1.66). scrapegate uses it for free JS rendering: a plain fetch that comes back as a JS shell or a simple bot wall is re-rendered in the browser before any paid provider is tried. Any other app on the LAN can use it too:
+
+```python
+from playwright.async_api import async_playwright   # client must be playwright 1.66.x
+async with async_playwright() as p:
+    browser = await p.chromium.connect("ws://192.168.8.117:8004/<PLAYWRIGHT_TOKEN>")
+```
+- The token is in `config/browser.env` (gitignored). A URL without the right path is refused. Rotate it by editing that file and running `docker compose up -d`.
+- Each client gets its own browser context, so no cookies or sessions are shared. Concurrency is capped with `--max-clients` (8) and memory with `mem_limit` (3g).
+- scrapegate's own browser sessions go through the SSRF guard on every request. **Other clients are not guarded:** anyone with the token can browse your LAN from that container.
 
 ## Endpoints
 
@@ -62,6 +76,10 @@ claude mcp add --transport http scrapegate http://192.168.8.117:8003/mcp --heade
 - Credits are reserved before each call, so concurrent requests can't overshoot. A failed call releases its reservation. When a provider reports the actual cost (Scrapfly, Serper, Firecrawl), that number is recorded.
 - Once a day, and on `GET /usage?refresh=true`, provider-reported usage is pulled (Scrapfly, ScraperAPI, Firecrawl, Tavily). If a provider reports more usage than the ledger shows, the gap is added to the ledger. Adjustments only ever reduce the remaining allowance.
 - Bad keys, rate limits and quota errors put that provider in a cooldown (1h, 60s and 6h respectively).
+
+## SSRF guard
+- scrapegate refuses to fetch private/internal targets (loopback, RFC1918 LAN, link-local/cloud metadata, CGNAT, IPv6 ULA, `localhost`, `*.local`, `*.internal`, non-http(s) schemes) and checks every redirect hop. Hostnames are resolved and all addresses must be public. Violations return HTTP 400 `blocked target`.
+- `SCRAPEGATE_ALLOW_HOSTS=host1,host2` exempts specific hostnames; `SCRAPEGATE_ALLOW_PRIVATE=1` disables the guard entirely.
 
 ## Adding a provider
 Subclass `Provider` (`src/scrapegate/providers/base.py`), register it in `providers/__init__.py`, add a block to `config/providers.yaml` and add its key to `config.py` and `.env.example`.

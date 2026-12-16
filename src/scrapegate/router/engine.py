@@ -151,6 +151,8 @@ class Router:
                     self.cooldowns[p.name] = (time.time() + COOLDOWN[e.kind], e.kind)
                 if e.partial is not None and (partial is None or (better and better(e.partial, partial.value))):
                     partial = Outcome(e.partial, p.name, e.credits, request=preq, partial=True)
+                if e.kind == "bad_request" and e.status == 400 and "blocked target" in e.message:
+                    raise RoutingError(400, e.message, attempts) from e
                 if e.kind == "bad_request" and e.status in (404, 410):
                     raise RoutingError(404, f"target not found (HTTP {e.status})", attempts) from e
                 errors.append(e)

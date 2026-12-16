@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from scrapegate import __version__
 from scrapegate.api.routes import router
 from scrapegate.auth import APIKeyMiddleware
+from scrapegate.browser import pool
 from scrapegate.config import get_providers_config, get_settings
 from scrapegate.db import DB
 from scrapegate.mcp_server import _state, mcp
@@ -56,6 +57,7 @@ async def lifespan(app: FastAPI):
                 yield
             finally:
                 task.cancel()
+                await pool.close()
     await db.close()
 
 

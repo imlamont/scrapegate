@@ -1,3 +1,7 @@
+import os
+
+os.environ.setdefault("SCRAPEGATE_DISABLE_BROWSER", "1")  # tests never launch a real browser
+
 import httpx
 import pytest
 import pytest_asyncio
@@ -33,3 +37,21 @@ async def make_service():
     for db, client in made:
         await client.aclose()
         await db.close()
+
+
+@pytest.fixture(autouse=True)
+def _fake_dns(monkeypatch):
+    """Resolve *.test hosts to a public address so mocked tests pass the SSRF guard; other hosts resolve normally."""
+    from scrapegate import netguard
+
+    real = netguard._resolve
+
+    async def fake(host: str, port: int) -> list[str]:
+        if host.endswith(".test"):
+            return ["93.184.215.14"]
+        return await real(host, port)
+
+    monkeypatch.setattr(netguard, "_resolve", fake)
+    netguard._cache.clear()
+    for var in ("SCRAPEGATE_ALLOW_PRIVATE", "SCRAPEGATE_ALLOW_HOSTS"):
+        monkeypatch.delenv(var, raising=False)

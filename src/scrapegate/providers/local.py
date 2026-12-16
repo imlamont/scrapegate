@@ -8,15 +8,12 @@ from urllib.parse import urljoin, urlparse
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
+from scrapegate.netguard import BlockedTarget, check_url
 from scrapegate.content import convert, looks_blocked, needs_js, title_of
 from scrapegate.providers.base import MapOut, Provider, ProviderError, ScrapeOut
 from scrapegate.schemas import MapRequest, ScrapeRequest
 
-try:  # optional: tier-0 JS rendering
-    from playwright.async_api import async_playwright  # type: ignore
-    HAS_PLAYWRIGHT = True
-except ImportError:  # pragma: no cover
-    HAS_PLAYWRIGHT = False
+from scrapegate.browser import pool
 
 LOC_RE = re.compile(r"<loc>\s*(.*?)\s*</loc>", re.I | re.S)
 SKIP_EXT = re.compile(r"\.(jpg|jpeg|png|gif|webp|svg|ico|css|js|pdf|zip|gz|mp4|mp3|woff2?|ttf)(\?|$)", re.I)
@@ -24,7 +21,7 @@ SKIP_EXT = re.compile(r"\.(jpg|jpeg|png|gif|webp|svg|ico|css|js|pdf|zip|gz|mp4|m
 
 class Local(Provider):
     name = "local"
-    capabilities = {"scrape", "map"} | ({"js"} if HAS_PLAYWRIGHT else set())
+    capabilities = {"scrape", "map"} | ({"js"} if pool.available else set())
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -34,38 +31,35 @@ class Local(Provider):
         }
 
     async def _fetch(self, url: str):
+        """GET with manual redirect handling so every hop passes the SSRF guard."""
         try:
-            return await self.client.get(url, headers=self._headers(), follow_redirects=True)
+            for _ in range(11):
+                await check_url(url)
+                resp = await self.client.get(url, headers=self._headers(), follow_redirects=False)
+                loc = resp.headers.get("location")
+                if resp.status_code in (301, 302, 303, 307, 308) and loc:
+                    url = urljoin(str(resp.url), loc)
+                    continue
+                return resp
+            raise ProviderError("transient", "too many redirects")
+        except BlockedTarget as e:
+            raise ProviderError("bad_request", str(e), status=400) from e
+        except ProviderError:
+            raise
         except Exception as e:  # network errors -> transient
             raise ProviderError("transient", f"{type(e).__name__}: {e}") from e
 
     async def _render(self, url: str) -> tuple[str, int, str]:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch()
-            try:
-                page = await browser.new_page(user_agent=self.settings.user_agent)
-                resp = await page.goto(url, wait_until="networkidle", timeout=45000)
-                return await page.content(), (resp.status if resp else 200), page.url
-            finally:
-                await browser.close()
+        try:
+            await check_url(url)
+        except BlockedTarget as e:
+            raise ProviderError("bad_request", str(e), status=400) from e
+        try:
+            return await pool.render(url, self.settings.user_agent)
+        except Exception as e:
+            raise ProviderError("transient", f"browser: {type(e).__name__}: {str(e)[:200]}") from e
 
-    async def scrape(self, req: ScrapeRequest) -> ScrapeOut:
-        url = str(req.url)
-        if req.antibot:
-            raise ProviderError("unsupported", "antibot requested")
-        if req.render_js:
-            if not HAS_PLAYWRIGHT:
-                raise ProviderError("unsupported", "JS rendering not available locally")
-            html, status, final = await self._render(url)
-        else:
-            resp = await self._fetch(url)
-            status, final = resp.status_code, str(resp.url)
-            ctype = resp.headers.get("content-type", "")
-            if status < 400 and ctype and "html" not in ctype and "xml" not in ctype:
-                if ctype.startswith("text/") or "json" in ctype:
-                    return ScrapeOut(content=resp.text, format="text", final_url=final, status_code=status)
-                raise ProviderError("unsupported", f"non-HTML content-type {ctype}")
-            html = resp.text
+    def _evaluate(self, req: ScrapeRequest, html: str, status: int, final: str) -> ScrapeOut:
         blocked = looks_blocked(status, html)
         if blocked:
             raise ProviderError("blocked", blocked, status=status)
@@ -81,6 +75,37 @@ class Local(Provider):
                 err.partial = out
             raise err
         return out
+
+    async def scrape(self, req: ScrapeRequest) -> ScrapeOut:
+        url = str(req.url)
+        if req.antibot:
+            raise ProviderError("unsupported", "antibot requested")
+        if req.render_js:
+            if not pool.available:
+                raise ProviderError("unsupported", "JS rendering not available locally")
+            return self._evaluate(req, *await self._render(url))
+        resp = await self._fetch(url)
+        status, final = resp.status_code, str(resp.url)
+        ctype = resp.headers.get("content-type", "")
+        if status < 400 and ctype and "html" not in ctype and "xml" not in ctype:
+            if ctype.startswith("text/") or "json" in ctype:
+                return ScrapeOut(content=resp.text, format="text", final_url=final, status_code=status, credits=0)
+            raise ProviderError("unsupported", f"non-HTML content-type {ctype}")
+        try:
+            return self._evaluate(req, resp.text, status, final)
+        except ProviderError as e:
+            # Plain fetch hit a JS shell or a bot wall: retry once in the real browser (still tier 0, free).
+            if e.kind not in ("empty", "blocked") or not pool.available:
+                raise
+            try:
+                out = self._evaluate(req, *await self._render(url))
+            except ProviderError as e2:
+                if e2.kind not in ("empty", "blocked"):
+                    raise e from e2  # browser itself failed: keep the original signal for escalation
+                e2.partial = e2.partial or e.partial
+                raise e2 from e
+            out.raw = {**(out.raw or {}), "rendered": True} if req.include_raw else None
+            return out
 
     async def map(self, req: MapRequest) -> MapOut:
         start = str(req.url)

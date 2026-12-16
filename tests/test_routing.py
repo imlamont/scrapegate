@@ -146,3 +146,36 @@ def test_period_bounds():
     assert (s.month, s.day, n.month, n.day) == (11, 15, 12, 15)
     s, n = period_bounds(ProviderConfig(kind="monthly", reset_day=31), datetime(2027, 2, 28, 5, tzinfo=timezone.utc))
     assert (s.month, s.day, n.month, n.day) == (2, 28, 3, 31)
+
+
+@respx.mock
+async def test_local_browser_retry_rescues_js_shell(make_service, monkeypatch):
+    from scrapegate.browser import pool
+    svc = await make_service(scrapfly_api_key="k")
+    monkeypatch.setattr(type(pool), "available", property(lambda self: True))
+
+    async def fake_render(url, ua, timeout_ms=45000):
+        return ARTICLE, 200, url
+    monkeypatch.setattr(pool, "render", fake_render)
+    respx.get("https://site.test/spa").respond(html="<html><body><div id=root></div>" + "<script></script>" * 6
+                                                   + "</body></html>")
+    sf = respx.get(url__startswith="https://api.scrapfly.io/scrape")
+    r = await svc.scrape(ScrapeRequest(url="https://site.test/spa"), FREE)
+    assert r.meta.provider == "local" and "hello world" in r.content and not sf.called
+
+
+@respx.mock
+async def test_browser_failure_keeps_blocked_signal(make_service, monkeypatch):
+    from scrapegate.browser import pool
+    svc = await make_service(scrapfly_api_key="k")
+    monkeypatch.setattr(type(pool), "available", property(lambda self: True))
+
+    async def broken_render(url, ua, timeout_ms=45000):
+        raise RuntimeError("browser down")
+    monkeypatch.setattr(pool, "render", broken_render)
+    respx.get("https://site.test/w").respond(403, html=WALL)
+    respx.get(url__startswith="https://r.jina.ai/").respond(451, json={"code": 451})
+    sf = respx.get(url__startswith="https://api.scrapfly.io/scrape").respond(
+        json={"result": {"success": True, "content": ARTICLE, "status_code": 200}})
+    r = await svc.scrape(ScrapeRequest(url="https://site.test/w"), FULL)
+    assert r.meta.provider == "scrapfly" and "asp=true" in str(sf.calls.last.request.url)

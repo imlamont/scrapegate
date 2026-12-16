@@ -19,6 +19,7 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 from scrapegate.content import convert
 from scrapegate.config import POLICIES, Policy, ProvidersFile, Settings
 from scrapegate.db import DB
+from scrapegate.netguard import BlockedTarget, check_url
 from scrapegate.providers import Provider, ProviderError
 from scrapegate.router.engine import Outcome, Router, RoutingError
 from scrapegate.schemas import (
@@ -93,6 +94,10 @@ class Service:
 
     # ---------- scrape ----------
     async def scrape(self, req: ScrapeRequest, policy: Policy, key_name: str | None = None) -> ScrapeResponse:
+        try:
+            await check_url(str(req.url))
+        except BlockedTarget as e:
+            raise RoutingError(400, str(e), []) from e
         t0 = time.monotonic()
         ck = _cache_key("scrape", req.model_dump(include={"url", "format", "render_js", "antibot", "main_content",
                                                            "provider"}))
@@ -135,6 +140,10 @@ class Service:
 
     # ---------- map ----------
     async def map(self, req: MapRequest, policy: Policy, key_name: str | None = None) -> MapResponse:
+        try:
+            await check_url(str(req.url))
+        except BlockedTarget as e:
+            raise RoutingError(400, str(e), []) from e
         t0 = time.monotonic()
         ck = _cache_key("map", req.model_dump(include={"url", "limit", "provider"}))
         if not req.fresh and (hit := await self.db.cache_get(ck)):
@@ -153,6 +162,10 @@ class Service:
 
     # ---------- crawl ----------
     async def crawl_start(self, req: CrawlRequest, policy: Policy, key_name: str | None = None) -> CrawlJob:
+        try:
+            await check_url(str(req.url))
+        except BlockedTarget as e:
+            raise RoutingError(400, str(e), []) from e
         job = CrawlJob(id=uuid.uuid4().hex[:16], status="queued", url=str(req.url), limit=req.limit,
                        provider=req.provider or "local")
         if req.provider and req.provider != "local":

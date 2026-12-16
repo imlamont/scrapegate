@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,17 +27,17 @@ class Settings(BaseSettings):
     http_timeout: float = Field(30.0, alias="SCRAPEGATE_HTTP_TIMEOUT")
 
     # Provider API keys: a provider is enabled only when its key is set.
-    exa_api_key: str | None = Field(None, alias="EXA_API_KEY")
-    scrapfly_api_key: str | None = Field(None, alias="SCRAPFLY_API_KEY")
-    brightdata_api_key: str | None = Field(None, alias="BRIGHTDATA_API_KEY")
+    exa_api_key: str | None = Field(None, validation_alias=AliasChoices("EXA_API_KEY", "EXA_KEY"))
+    scrapfly_api_key: str | None = Field(None, validation_alias=AliasChoices("SCRAPFLY_API_KEY", "SCRAPFLY_KEY"))
+    brightdata_api_key: str | None = Field(None, validation_alias=AliasChoices("BRIGHTDATA_API_KEY", "BRIGHTDATA_KEY"))
     brightdata_zone: str | None = Field(None, alias="BRIGHTDATA_ZONE")
     brightdata_serp_zone: str | None = Field(None, alias="BRIGHTDATA_SERP_ZONE")
-    tavily_api_key: str | None = Field(None, alias="TAVILY_API_KEY")
-    brave_api_key: str | None = Field(None, alias="BRAVE_API_KEY")
-    serper_api_key: str | None = Field(None, alias="SERPER_API_KEY")
-    firecrawl_api_key: str | None = Field(None, alias="FIRECRAWL_API_KEY")
-    scraperapi_api_key: str | None = Field(None, alias="SCRAPERAPI_API_KEY")
-    jina_api_key: str | None = Field(None, alias="JINA_API_KEY")
+    tavily_api_key: str | None = Field(None, validation_alias=AliasChoices("TAVILY_API_KEY", "TAVILY_KEY"))
+    brave_api_key: str | None = Field(None, validation_alias=AliasChoices("BRAVE_API_KEY", "BRAVE_KEY"))
+    serper_api_key: str | None = Field(None, validation_alias=AliasChoices("SERPER_API_KEY", "SERPER_KEY"))
+    firecrawl_api_key: str | None = Field(None, validation_alias=AliasChoices("FIRECRAWL_API_KEY", "FIRECRAWL_KEY"))
+    scraperapi_api_key: str | None = Field(None, validation_alias=AliasChoices("SCRAPERAPI_API_KEY", "SCRAPERAPI_KEY"))
+    jina_api_key: str | None = Field(None, validation_alias=AliasChoices("JINA_API_KEY", "JINA_KEY"))
 
 
 class OpConfig(BaseModel):

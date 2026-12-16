@@ -23,14 +23,30 @@ services:
       - SETGID
       - SETUID
 
+  browser:
+    # Shared Playwright server (headless Chromium/Firefox/WebKit). scrapegate uses it for JS rendering;
+    # other LAN apps can connect at ws://<BIND_IP>:8004/<PLAYWRIGHT_TOKEN> (token in config/browser.env).
+    build: ./browser
+    container_name: ${BROWSER_CONTAINER:-playwright}
+    restart: unless-stopped
+    init: true
+    ipc: private
+    shm_size: 1gb
+    mem_limit: ${BROWSER_MEM_LIMIT:-3g}
+    env_file: config/browser.env
+    ports:
+      - ${BIND_IP:-192.168.8.117}:${BROWSER_HOST_PORT:-8004}:3000   # Playwright server (ws), token-protected path
+
   api:
     build: .
     container_name: ${API_CONTAINER:-scrapegate}
     restart: unless-stopped
-    depends_on: [searxng]
+    depends_on: [searxng, browser]
     ports:
       - ${BIND_IP:-192.168.8.117}:${API_HOST_PORT:-8003}:8003       # REST (/docs) + MCP (/mcp)
-    env_file: .env
+    env_file:
+      - .env
+      - config/browser.env       # SCRAPEGATE_BROWSER_WS=ws://browser:3000/<token>
     environment:
       - SEARXNG_URL=http://searxng:8001
     volumes:
