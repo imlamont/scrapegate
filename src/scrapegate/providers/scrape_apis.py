@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from scrapegate.politeness import parse_retry_after
 from scrapegate.content import convert, looks_blocked, title_of
 from scrapegate.providers.base import (
     MapOut, Provider, ProviderError, RemoteUsage, ScrapeOut, SearchOut, classify_status,
@@ -187,7 +188,8 @@ class Scrapfly(Provider):
             data = resp.json()
         except ValueError:
             raise ProviderError(classify_status(resp.status_code, resp.text), resp.text[:300],
-                                status=resp.status_code, credits=cost)
+                                status=resp.status_code, credits=cost,
+                                retry_after=parse_retry_after(resp.headers) if resp.status_code == 429 else None)
         result = data.get("result") or {}
         if resp.status_code >= 400 or not result.get("success", True):
             code = str(data.get("code") or (result.get("error") or {}).get("code") or "")
@@ -202,7 +204,8 @@ class Scrapfly(Provider):
                 kind = "auth"
             else:
                 kind = "transient"
-            raise ProviderError(kind, f"{code}: {msg}", status=resp.status_code, credits=cost)
+            raise ProviderError(kind, f"{code}: {msg}", status=resp.status_code, credits=cost,
+                                retry_after=parse_retry_after(resp.headers) if kind == "rate_limited" else None)
         content = result.get("content") or ""
         status = result.get("status_code")
         if "format" in params:

@@ -118,6 +118,7 @@ class CrawlJob(BaseModel):
     url: str
     provider: str | None = None
     pages_done: int = 0
+    skipped_robots: int = 0
     limit: int = 0
     pages: list[CrawlPage] = []
     error: str | None = None

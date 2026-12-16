@@ -10,6 +10,8 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from scrapegate.netguard import BlockedTarget, check_url
 from scrapegate.content import convert, looks_blocked, needs_js, title_of
+from scrapegate import politeness
+from scrapegate.politeness import host_key, host_limiter, parse_retry_after, robots, robots_mode
 from scrapegate.providers.base import MapOut, Provider, ProviderError, ScrapeOut
 from scrapegate.schemas import MapRequest, ScrapeRequest
 
@@ -35,7 +37,10 @@ class Local(Provider):
         try:
             for _ in range(11):
                 await check_url(url)
-                resp = await self.client.get(url, headers=self._headers(), follow_redirects=False)
+                host = host_key(url)
+                self._check_not_backed_off(host)
+                async with host_limiter.slot(host):
+                    resp = await self.client.get(url, headers=self._headers(), follow_redirects=False)
                 loc = resp.headers.get("location")
                 if resp.status_code in (301, 302, 303, 307, 308) and loc:
                     url = urljoin(str(resp.url), loc)
@@ -49,15 +54,41 @@ class Local(Provider):
         except Exception as e:  # network errors -> transient
             raise ProviderError("transient", f"{type(e).__name__}: {e}") from e
 
+    @staticmethod
+    def _check_not_backed_off(host: str) -> None:
+        """Refuse (without sending anything) while a target has told us to back off."""
+        remaining = host_limiter.blocked_for(host)
+        if remaining > 0:
+            raise ProviderError("target_rate_limited", f"{host} asked us to back off; {int(remaining)}s remaining",
+                                status=429, retry_after=remaining)
+
+    @staticmethod
+    def _throttled(status: int, headers, html: str) -> bool:
+        """True for a genuine target rate limit (429, or 503 + Retry-After) that is not a bot-challenge page."""
+        if status == 429 or (status == 503 and headers is not None and headers.get("retry-after") is not None):
+            return not looks_blocked(status, html)
+        return False
+
+    @staticmethod
+    def _give_up_throttled(host: str, status: int, ra: float) -> None:
+        host_limiter.backoff(host, ra)
+        raise ProviderError("target_rate_limited", f"HTTP {status}", status=status, retry_after=ra)
+
     async def _render(self, url: str) -> tuple[str, int, str]:
         try:
             await check_url(url)
         except BlockedTarget as e:
             raise ProviderError("bad_request", str(e), status=400) from e
+        host = host_key(url)
+        self._check_not_backed_off(host)
         try:
-            return await pool.render(url, self.settings.user_agent)
+            async with host_limiter.slot(host):
+                html, status, final = await pool.render(url, self.settings.user_agent)
         except Exception as e:
             raise ProviderError("transient", f"browser: {type(e).__name__}: {str(e)[:200]}") from e
+        if self._throttled(status, None, html):  # browser responses carry no headers here: no Retry-After
+            self._give_up_throttled(host, status, 30.0)
+        return html, status, final
 
     def _evaluate(self, req: ScrapeRequest, html: str, status: int, final: str) -> ScrapeOut:
         blocked = looks_blocked(status, html)
@@ -80,11 +111,24 @@ class Local(Provider):
         url = str(req.url)
         if req.antibot:
             raise ProviderError("unsupported", "antibot requested")
+        if robots_mode() == "all" and not await robots.can_fetch(url, self._fetch):
+            raise ProviderError("robots_disallowed", "disallowed by robots.txt", status=403)
         if req.render_js:
             if not pool.available:
                 raise ProviderError("unsupported", "JS rendering not available locally")
             return self._evaluate(req, *await self._render(url))
         resp = await self._fetch(url)
+        if self._throttled(resp.status_code, resp.headers, resp.text):
+            host = host_key(url)
+            ra = parse_retry_after(resp.headers)
+            ra = 30.0 if ra is None else ra
+            if ra > 5:
+                self._give_up_throttled(host, resp.status_code, ra)
+            await politeness.sleep(ra)
+            resp = await self._fetch(url)
+            if self._throttled(resp.status_code, resp.headers, resp.text):
+                ra2 = parse_retry_after(resp.headers)
+                self._give_up_throttled(host, resp.status_code, 30.0 if ra2 is None else ra2)
         status, final = resp.status_code, str(resp.url)
         ctype = resp.headers.get("content-type", "")
         if status < 400 and ctype and "html" not in ctype and "xml" not in ctype:

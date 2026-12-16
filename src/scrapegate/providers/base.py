@@ -2,26 +2,33 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal
 
 import httpx
 
 from scrapegate.config import ProviderConfig, Settings
+from scrapegate.politeness import backoff_delay, parse_retry_after
 from scrapegate.schemas import MapRequest, ScrapeRequest, SearchRequest, SearchResult
 
-ErrorKind = Literal["blocked", "quota", "auth", "rate_limited", "transient", "unsupported", "bad_request", "empty"]
+ErrorKind = Literal["blocked", "quota", "auth", "rate_limited", "transient", "unsupported", "bad_request", "empty",
+                 "target_rate_limited", "robots_disallowed"]
+
+_sleep = asyncio.sleep  # tests monkeypatch this to skip waits
 
 
 class ProviderError(Exception):
     """A provider call failed. `kind` drives the executor's fallback decision."""
 
-    def __init__(self, kind: ErrorKind, message: str, *, credits: float = 0, status: int | None = None):
+    def __init__(self, kind: ErrorKind, message: str, *, credits: float = 0, status: int | None = None,
+                 retry_after: float | None = None):
         super().__init__(message)
         self.kind = kind
         self.message = message
         self.credits = credits  # credits charged despite the failure (usually 0)
         self.status = status
+        self.retry_after = retry_after
         self.partial: Any = None  # a usable-but-weak result, returned if nothing better is found
 
     def __str__(self) -> str:
@@ -119,17 +126,46 @@ class Provider:
         return oc.cost
 
     async def _request(self, method: str, url: str, **kw: Any) -> httpx.Response:
-        try:
-            resp = await self.client.request(method, url, **kw)
-        except httpx.TimeoutException as e:
-            raise ProviderError("transient", f"timeout: {e}") from e
-        except httpx.HTTPError as e:
-            raise ProviderError("transient", f"http error: {e}") from e
-        if resp.status_code >= 400:
+        """Send a request with a conservative retry policy.
+
+        Retried: connection failures (request never processed) and 502/503/504 (<= 2 retries), and one retry of a
+        429 whose Retry-After is short. Never retried: read timeouts (the provider may have processed and charged).
+        """
+        retries = 0
+        rate_retried = False
+        while True:
+            try:
+                resp = await self.client.request(method, url, **kw)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:  # never reached the provider: safe to retry
+                if retries < 2:
+                    await _sleep(backoff_delay(retries))
+                    retries += 1
+                    continue
+                raise ProviderError("transient", f"http error: {e}") from e
+            except httpx.TimeoutException as e:
+                raise ProviderError("transient", f"timeout: {e}") from e
+            except httpx.HTTPError as e:
+                raise ProviderError("transient", f"http error: {e}") from e
+            if resp.status_code < 400:
+                return resp
             body = resp.text[:500]
-            raise ProviderError(classify_status(resp.status_code, body), f"HTTP {resp.status_code}: {body}",
-                                status=resp.status_code)
-        return resp
+            status = resp.status_code
+            if status in (502, 503, 504):
+                ra = parse_retry_after(resp.headers)
+                if retries < 2 and (ra is None or ra <= 10):
+                    await _sleep(ra if ra is not None else backoff_delay(retries))
+                    retries += 1
+                    continue
+                raise ProviderError("transient", f"HTTP {status}: {body}", status=status, retry_after=ra)
+            if status == 429:
+                ra = parse_retry_after(resp.headers)
+                kind = classify_status(status, body)
+                if kind == "rate_limited" and ra is not None and ra <= 5 and not rate_retried:
+                    rate_retried = True
+                    await _sleep(ra)
+                    continue
+                raise ProviderError(kind, f"HTTP {status}: {body}", status=status, retry_after=ra)
+            raise ProviderError(classify_status(status, body), f"HTTP {status}: {body}", status=status)
 
     # ---- ops (override) ----
     async def search(self, req: SearchRequest) -> SearchOut:

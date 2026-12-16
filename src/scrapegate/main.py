@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from contextlib import asynccontextmanager
 
 import httpx
@@ -69,7 +70,8 @@ app.include_router(router)
 
 @app.exception_handler(RoutingError)
 async def routing_error(_: Request, e: RoutingError) -> JSONResponse:
-    return JSONResponse(status_code=e.status, content=e.to_dict())
+    headers = {"Retry-After": str(math.ceil(e.retry_after))} if e.retry_after is not None else None
+    return JSONResponse(status_code=e.status, content=e.to_dict(), headers=headers)
 
 
 app.mount("/", mcp_app)  # serves /mcp; mounted last so REST routes take precedence

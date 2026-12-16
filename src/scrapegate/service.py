@@ -19,7 +19,9 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 from scrapegate.content import convert
 from scrapegate.config import POLICIES, Policy, ProvidersFile, Settings
 from scrapegate.db import DB
+from scrapegate import politeness
 from scrapegate.netguard import BlockedTarget, check_url
+from scrapegate.politeness import backoff_delay, robots
 from scrapegate.providers import Provider, ProviderError
 from scrapegate.router.engine import Outcome, Router, RoutingError
 from scrapegate.schemas import (
@@ -192,12 +194,36 @@ class Service:
         queue: deque[tuple[str, int]] = deque([(str(req.url), 0)])
         seen = {str(req.url)}
         job.status = "running"
+        use_robots = politeness.robots_mode() != "off"
+        fetch = self.router.providers["local"]._fetch
+        delay = politeness.crawl_delay_floor()
+        consecutive_429 = 0
         try:
+            if use_robots:
+                if not await robots.can_fetch(str(req.url), fetch):
+                    job.status, job.error = "failed", "start URL disallowed by robots.txt"
+                    await self.db.crawl_save(job.id, job.model_dump())
+                    return
+                delay = max(delay, await robots.crawl_delay(str(req.url), fetch) or 0.0)
             while queue and job.pages_done < req.limit:
                 url, depth = queue.popleft()
+                if use_robots and not await robots.can_fetch(url, fetch):
+                    job.skipped_robots += 1
+                    continue
                 page = CrawlPage(url=url)
                 try:
-                    r = await self.scrape(ScrapeRequest(url=url, format="html"), page_policy, key_name)
+                    attempt = 0
+                    while True:
+                        try:
+                            r = await self.scrape(ScrapeRequest(url=url, format="html"), page_policy, key_name)
+                            break
+                        except RoutingError as e:
+                            if e.status != 429 or attempt >= 2:
+                                raise
+                            wait = (e.retry_after or backoff_delay(attempt, base=5.0, cap=60.0)) * (2 ** attempt)
+                            await politeness.sleep(min(300.0, wait))
+                            attempt += 1
+                    consecutive_429 = 0
                     html = r.content
                     page.title, page.provider = r.title, r.meta.provider
                     job.credits_used += r.meta.credits_used
@@ -215,10 +241,15 @@ class Service:
                             queue.append((link, depth + 1))
                 except RoutingError as e:
                     page.error = e.message
+                    consecutive_429 = consecutive_429 + 1 if e.status == 429 else 0
                 job.pages.append(page)
                 job.pages_done += 1
                 await self.db.crawl_save(job.id, job.model_dump())
-                await asyncio.sleep(0.5)  # be polite to the target site
+                if consecutive_429 >= 3:
+                    job.error = "stopped early: target rate limiting"
+                    break
+                if queue and job.pages_done < req.limit:  # no wait after the last page
+                    await politeness.sleep(delay)  # crawl delay: robots Crawl-delay, floor SCRAPEGATE_CRAWL_DELAY
             job.status = "completed"
         except Exception as e:  # pragma: no cover
             log.exception("crawl %s failed", job.id)

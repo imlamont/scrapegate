@@ -75,6 +75,25 @@ Every response has `meta.provider`, `meta.credits_used`, `meta.cached` and `meta
 claude mcp add --transport http scrapegate http://<host>:8003/mcp --header "X-API-Key: <key>"
 ```
 
+## Politeness and rate limits
+
+- **Per-host pacing**: direct fetches to target sites (local fetch, browser renders, crawler) are spaced by
+  `SCRAPEGATE_HOST_INTERVAL` (default 1s between request starts) with at most `SCRAPEGATE_HOST_CONCURRENCY` (default 2)
+  in flight per host.
+- **Target rate limits are never escalated**: if a site answers 429 (or 503 with `Retry-After`) and it is not a bot
+  challenge page, scrapegate stops, backs off that host, and returns 429 with `Retry-After`. It does not retry through
+  paid proxies or scraping APIs. Short waits (5s or less) are honored with one retry.
+- **`Retry-After` is honored** for both targets and provider APIs (also `X-RateLimit-Reset`); provider cooldowns use it
+  instead of the fixed default, and REST responses carry a `Retry-After` header when we know the wait.
+- **Retry policy**: connection errors and HTTP 502/503/504 are retried (max 2, exponential backoff with jitter); a 429
+  with a short `Retry-After` is retried once. Timeouts are never retried, to avoid double charges.
+- **robots.txt**: `SCRAPEGATE_ROBOTS=crawl` (default) makes the crawler obey it (disallowed URLs are skipped and
+  counted in `skipped_robots`, `Crawl-delay` is honored); `all` also applies it to single scrapes (403, no escalation);
+  `off` disables it. `SCRAPEGATE_ROBOTS_UA` sets the matched token (default `scrapegate`) and `SCRAPEGATE_CRAWL_DELAY`
+  the minimum delay between crawled pages (default 1s). A crawl stops early after repeated 429s.
+- **Per-provider limits**: `rate_limit: {rps, burst, concurrency}` in `config/providers.yaml` throttles calls client
+  side; a provider that stays busy for 10s is skipped for that request.
+
 ## Spend guard details
 - Caps, tiers, ranks and per-call costs live in `config/providers.yaml`. **Check each provider's dashboard and set `monthly_cap` at or below the free allowance.** Set `reset_day` to the day the provider's billing cycle resets.
 - Credits are reserved before each call, so concurrent requests can't overshoot. A failed call releases its reservation. When a provider reports the actual cost (Scrapfly, Serper, Firecrawl), that number is recorded.

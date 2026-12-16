@@ -44,12 +44,20 @@ class OpConfig(BaseModel):
     cost_antibot: float | None = None
 
 
+class RateLimit(BaseModel):
+    """Client-side limits applied before calling a provider (so we never trip its server-side limiter)."""
+    rps: float | None = None
+    burst: int = 1
+    concurrency: int | None = None
+
+
 class ProviderConfig(BaseModel):
     tier: int = 1
     kind: Literal["monthly", "one_time", "unlimited"] = "monthly"
     monthly_cap: float | None = None
     reset_day: int = 1
     ops: dict[str, OpConfig] = {}
+    rate_limit: RateLimit | None = None
 
 
 class ProvidersFile(BaseModel):

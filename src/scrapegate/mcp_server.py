@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -33,7 +34,8 @@ def _svc():
 
 def _err(e: RoutingError) -> str:
     tried = "; ".join(f"{a.provider}: {a.reason}" for a in e.attempts if a.reason)
-    return f"Error ({e.status}): {e.message}" + (f" [{tried}]" if tried else "")
+    wait = f" (retry after {math.ceil(e.retry_after)}s)" if e.retry_after is not None else ""
+    return f"Error ({e.status}): {e.message}{wait}" + (f" [{tried}]" if tried else "")
 
 
 @mcp.tool()
