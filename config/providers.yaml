@@ -6,6 +6,9 @@
 #                Keep it at or below the provider's free allowance. Units are the provider's own credits.
 # ops.<op>.rank: lower = tried first. Within a rank, the provider with the most remaining quota (%) goes first.
 # ops.<op>.cost: estimated credits per call (actual cost is used when the provider reports it).
+# rate_limit:    optional client-side limit per provider, applied before each call: rps (+ burst) token bucket and/or
+#                concurrency cap. If a slot is not free within 10s the provider is skipped for that request.
+#                The values below are conservative guesses; adjust to your plan.
 #
 # Free-tier figures are as of Dec 2026 and vary by source: check each dashboard and adjust caps.
 # A provider is enabled only when its API key env var is set (tier-0 providers need none).
@@ -27,6 +30,7 @@ providers:
   jina:             # r.jina.ai reader; free without a key (rate limited), free trial tokens with one
     tier: 1
     kind: unlimited
+    rate_limit: {rps: 0.3, burst: 2, concurrency: 2}   # keyless ~20 RPM; conservative
     ops:
       scrape: {rank: 10, cost: 0}
 
@@ -35,6 +39,7 @@ providers:
     kind: monthly
     monthly_cap: 950
     reset_day: 1
+    rate_limit: {rps: 1.5, burst: 3}   # conservative; adjust to your plan
     ops:
       search: {rank: 10, cost: 1}
       scrape: {rank: 20, cost: 1}
@@ -44,6 +49,7 @@ providers:
     kind: monthly
     monthly_cap: 900
     reset_day: 1
+    rate_limit: {rps: 1, burst: 1}   # free plan 1 qps; conservative
     ops:
       search: {rank: 10, cost: 1}
 
@@ -52,6 +58,7 @@ providers:
     kind: monthly
     monthly_cap: 900
     reset_day: 1
+    rate_limit: {rps: 4, burst: 4}   # conservative; adjust to your plan
     ops:
       search: {rank: 15, cost: 1}
       scrape: {rank: 25, cost: 1}
@@ -61,6 +68,7 @@ providers:
     kind: monthly
     monthly_cap: 950
     reset_day: 1
+    rate_limit: {rps: 0.15, burst: 2, concurrency: 2}   # free plan ~10/min; conservative
     ops:
       search: {rank: 15, cost: 2}
       scrape: {rank: 20, cost: 1}
@@ -72,6 +80,7 @@ providers:
     kind: monthly
     monthly_cap: 950
     reset_day: 1
+    rate_limit: {concurrency: 5}   # conservative; adjust to your plan
     ops:
       scrape: {rank: 20, cost: 1, cost_js: 10}
 
@@ -80,6 +89,7 @@ providers:
     kind: monthly
     monthly_cap: 950
     reset_day: 1
+    rate_limit: {concurrency: 2}   # conservative; adjust to your plan
     ops:
       scrape: {rank: 30, cost: 1, cost_js: 6, cost_antibot: 30}
 
@@ -87,8 +97,19 @@ providers:
     tier: 2
     kind: one_time
     monthly_cap: 2400
+    rate_limit: {rps: 5, burst: 5}   # conservative; adjust to your plan
     ops:
       search: {rank: 50, cost: 1}
+
+# Rudeness levels (see README): per-level pacing toward target sites, and how long a domain's level is remembered.
+# SCRAPEGATE_HOST_INTERVAL, if set, overrides host_interval for every level.
+rudeness:
+  levels:
+    0: {host_interval: 3.0, host_concurrency: 1}    # polite
+    1: {host_interval: 1.0, host_concurrency: 2}    # standard
+    2: {host_interval: 1.0, host_concurrency: 2}    # assertive
+    3: {host_interval: 0.25, host_concurrency: 4}   # rude
+  memory_days: 7
 
 # Cache TTLs in seconds (override per request with ?fresh=true)
 cache_ttl:

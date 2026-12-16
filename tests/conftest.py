@@ -15,7 +15,8 @@ PROVIDERS = yaml.safe_load(open("config/providers.yaml"))
 
 
 def make_settings(**keys) -> Settings:
-    return Settings(SEARXNG_URL="http://searxng.test", **{k.upper(): v for k, v in keys.items()})
+    # _env_file=None: tests must not pick up real provider keys from a developer's .env
+    return Settings(_env_file=None, SEARXNG_URL="http://searxng.test", **{k.upper(): v for k, v in keys.items()})
 
 
 @pytest_asyncio.fixture
@@ -55,3 +56,26 @@ def _fake_dns(monkeypatch):
     netguard._cache.clear()
     for var in ("SCRAPEGATE_ALLOW_PRIVATE", "SCRAPEGATE_ALLOW_HOSTS"):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _politeness_reset(monkeypatch):
+    """Fresh limiter/robots state per test; no host pacing so tests stay fast; waits are skipped but recorded."""
+    from scrapegate import politeness
+    from scrapegate.providers import base
+
+    monkeypatch.setenv("SCRAPEGATE_HOST_INTERVAL", "0")
+    monkeypatch.delenv("SCRAPEGATE_CRAWL_DELAY", raising=False)
+    politeness.host_limiter.reset()
+    politeness.robots.reset()
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(politeness, "_sleep", fake_sleep)
+    monkeypatch.setattr(base, "_sleep", fake_sleep)
+    monkeypatch.setattr(politeness, "recorded_sleeps", sleeps, raising=False)
+    yield sleeps
+    politeness.host_limiter.reset()
+    politeness.robots.reset()

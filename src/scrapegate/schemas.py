@@ -11,6 +11,7 @@ class Attempt(BaseModel):
     provider: str
     outcome: Literal["ok", "skipped", "failed"]
     reason: str | None = None
+    level: int | None = None  # rudeness level this attempt ran at (scrape only)
 
 
 class Meta(BaseModel):
@@ -19,6 +20,8 @@ class Meta(BaseModel):
     cached: bool = False
     latency_ms: int = 0
     attempts: list[Attempt] = []
+    rudeness_used: int | None = None
+    rudeness_max: int | None = None
 
 
 # ---------- search ----------
@@ -65,6 +68,8 @@ class ScrapeRequest(BaseModel):
     fresh: bool = False
     include_raw: bool = False
     max_credits: float | None = None
+    rudeness: int | None = Field(None, ge=0, le=3)  # max level to climb to; default from the API key
+    level: int = Field(1, ge=0, le=3, exclude=True)  # internal: level this attempt runs at (set by Service)
 
 
 class ScrapeResponse(BaseModel):
@@ -85,6 +90,8 @@ class MapRequest(BaseModel):
     limit: int = Field(500, ge=1, le=5000)
     provider: str | None = None
     fresh: bool = False
+    rudeness: int | None = Field(None, ge=0, le=3)
+    level: int = Field(1, ge=0, le=3, exclude=True)  # internal: set by Service
 
 
 class MapResponse(BaseModel):
@@ -102,6 +109,7 @@ class CrawlRequest(BaseModel):
     format: Format = "markdown"
     allow_paid: bool = False  # local crawler: let pages escalate past tier 0
     provider: str | None = None  # "firecrawl" to use Firecrawl's crawler
+    rudeness: int | None = Field(None, ge=0, le=3)
 
 
 class CrawlPage(BaseModel):
@@ -118,6 +126,7 @@ class CrawlJob(BaseModel):
     url: str
     provider: str | None = None
     pages_done: int = 0
+    skipped_robots: int = 0
     limit: int = 0
     pages: list[CrawlPage] = []
     error: str | None = None

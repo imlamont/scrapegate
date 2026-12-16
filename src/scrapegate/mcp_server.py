@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -32,8 +33,10 @@ def _svc():
 
 
 def _err(e: RoutingError) -> str:
-    tried = "; ".join(f"{a.provider}: {a.reason}" for a in e.attempts if a.reason)
-    return f"Error ({e.status}): {e.message}" + (f" [{tried}]" if tried else "")
+    tried = "; ".join(f"{'L%d ' % a.level if a.level is not None else ''}{a.provider}: {a.reason}"
+                      for a in e.attempts if a.reason)
+    wait = f" (retry after {math.ceil(e.retry_after)}s)" if e.retry_after is not None else ""
+    return f"Error ({e.status}): {e.message}{wait}" + (f" [{tried}]" if tried else "")
 
 
 @mcp.tool()
@@ -82,7 +85,7 @@ async def search(query: str, num_results: int = 10, type: Literal["web", "news"]
 
 @mcp.tool()
 async def scrape_url(url: str, format: Literal["markdown", "text", "html"] = "markdown", render_js: bool = False,
-                     main_content: bool = True, max_chars: int = 30000,
+                     main_content: bool = True, max_chars: int = 30000, rudeness: int | None = None,
                      ctx: Context = None) -> str:  # type: ignore[assignment]
     """Fetch a web page and return its content (markdown by default).
 
@@ -92,31 +95,36 @@ async def scrape_url(url: str, format: Literal["markdown", "text", "html"] = "ma
         render_js: Render JavaScript first (for client-side rendered pages).
         main_content: Strip navigation/boilerplate and keep the main article content.
         max_chars: Truncate the returned content to this many characters.
+        rudeness: Highest scraping level to try, 0 polite .. 3 rude; default from your API key.
     """
     key_name, policy = _caller(ctx)
     try:
         r = await _svc().scrape(ScrapeRequest(url=url, format=format, render_js=render_js,
-                                              main_content=main_content), policy, key_name)
+                                              main_content=main_content, rudeness=rudeness), policy, key_name)
     except RoutingError as e:
         return _err(e)
     except ValueError as e:
         return f"Error: {e}"
     content = r.content if len(r.content) <= max_chars else r.content[:max_chars] + "\n\n[...truncated]"
     head = f"# {r.title}\n" if r.title else ""
-    return f"{head}Source: {r.final_url or r.url} (via {r.meta.provider})\n\n{content}"
+    lvl = f", level {r.meta.rudeness_used}" if r.meta.rudeness_used is not None else ""
+    return f"{head}Source: {r.final_url or r.url} (via {r.meta.provider}{lvl})\n\n{content}"
 
 
 @mcp.tool()
-async def map_site(url: str, limit: int = 200, ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
+async def map_site(url: str, limit: int = 200, rudeness: int | None = None,
+                   ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
     """List URLs on a website (sitemaps + on-page links).
 
     Args:
         url: Site or start URL.
         limit: Max URLs to return.
+        rudeness: Level to use, 0 polite .. 3 rude; default from your API key.
     """
     key_name, policy = _caller(ctx)
     try:
-        r = await _svc().map(MapRequest(url=url, limit=max(1, min(limit, 5000))), policy, key_name)
+        r = await _svc().map(MapRequest(url=url, limit=max(1, min(limit, 5000)), rudeness=rudeness), policy,
+                                 key_name)
     except RoutingError as e:
         return {"error": _err(e)}
     return {"url": r.url, "count": len(r.links), "links": r.links, "provider": r.meta.provider}
@@ -124,7 +132,7 @@ async def map_site(url: str, limit: int = 200, ctx: Context = None) -> dict[str,
 
 @mcp.tool()
 async def crawl_site(url: str, limit: int = 20, max_depth: int = 2, include: list[str] | None = None,
-                     exclude: list[str] | None = None,
+                     exclude: list[str] | None = None, rudeness: int | None = None,
                      ctx: Context = None) -> dict[str, Any]:  # type: ignore[assignment]
     """Start a background crawl of a site (same host only). Poll with crawl_status.
 
@@ -134,11 +142,13 @@ async def crawl_site(url: str, limit: int = 20, max_depth: int = 2, include: lis
         max_depth: Max link depth from the start URL.
         include: Regexes; only URLs matching one are followed.
         exclude: Regexes; matching URLs are skipped.
+        rudeness: Highest level to use for every page, 0 polite .. 3 rude; default from your API key.
     """
     key_name, policy = _caller(ctx)
     try:
         job = await _svc().crawl_start(CrawlRequest(url=url, limit=max(1, min(limit, 500)), max_depth=max_depth,
-                                                    include=include or [], exclude=exclude or []), policy, key_name)
+                                                    include=include or [], exclude=exclude or [],
+                                                    rudeness=rudeness), policy, key_name)
     except RoutingError as e:
         return {"error": _err(e)}
     return {"job_id": job.id, "status": job.status}

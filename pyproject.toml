@@ -1,6 +1,6 @@
 [project]
 name = "scrapegate"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted gateway that routes search/scrape requests across free-tier APIs, with bundled SearXNG and Playwright"
 authors = [
     { name = "Ian Lamont", email = "imlamont@comcast.net" }

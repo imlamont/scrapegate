@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -44,16 +44,47 @@ class OpConfig(BaseModel):
     cost_antibot: float | None = None
 
 
+class RateLimit(BaseModel):
+    """Client-side limits applied before calling a provider (so we never trip its server-side limiter)."""
+    rps: float | None = None
+    burst: int = 1
+    concurrency: int | None = None
+
+
 class ProviderConfig(BaseModel):
     tier: int = 1
     kind: Literal["monthly", "one_time", "unlimited"] = "monthly"
     monthly_cap: float | None = None
     reset_day: int = 1
     ops: dict[str, OpConfig] = {}
+    rate_limit: RateLimit | None = None
+
+
+class LevelPacing(BaseModel):
+    host_interval: float = 1.0  # min seconds between request starts to the same target host
+    host_concurrency: int = 2  # max concurrent requests per target host
+
+
+DEFAULT_PACING = {0: LevelPacing(host_interval=3.0, host_concurrency=1),
+                  1: LevelPacing(host_interval=1.0, host_concurrency=2),
+                  2: LevelPacing(host_interval=1.0, host_concurrency=2),
+                  3: LevelPacing(host_interval=0.25, host_concurrency=4)}
+
+
+class RudenessConfig(BaseModel):
+    levels: dict[int, LevelPacing] = {}
+    memory_days: float = 7  # how long a domain's successful level is remembered
+
+    @model_validator(mode="after")
+    def _fill_defaults(self) -> "RudenessConfig":
+        for n, pacing in DEFAULT_PACING.items():
+            self.levels.setdefault(n, pacing)
+        return self
 
 
 class ProvidersFile(BaseModel):
     providers: dict[str, ProviderConfig]
+    rudeness: RudenessConfig = RudenessConfig()
     cache_ttl: dict[str, int] = {"search": 21600, "scrape": 86400, "map": 86400}
 
 
@@ -61,11 +92,13 @@ class Policy(BaseModel):
     name: str
     max_tier: int = 2
     allowed_providers: list[str] | None = None  # None = any within max_tier
+    rudeness_default: int = Field(1, ge=0, le=3)  # level used when a request does not ask for one
+    rudeness_max: int = Field(1, ge=0, le=3)  # highest level this key may request
 
 
 POLICIES = {
-    "full": Policy(name="full", max_tier=2),
-    "free": Policy(name="free", max_tier=0),
+    "full": Policy(name="full", max_tier=2, rudeness_default=2, rudeness_max=3),
+    "free": Policy(name="free", max_tier=0, rudeness_default=1, rudeness_max=1),
 }
 
 
@@ -73,6 +106,8 @@ class KeyEntry(BaseModel):
     name: str
     sha256: str
     policy: str = "full"
+    rudeness_default: int | None = Field(None, ge=0, le=3)
+    rudeness_max: int | None = Field(None, ge=0, le=3)
 
 
 @lru_cache
@@ -100,7 +135,12 @@ def get_keys() -> dict[str, tuple[str, Policy]]:
     out: dict[str, tuple[str, Policy]] = {}
     for raw in data.get("keys", []):
         entry = KeyEntry.model_validate(raw)
-        out[entry.sha256] = (entry.name, POLICIES[entry.policy])
+        policy = POLICIES[entry.policy]
+        upd = {k: v for k, v in (("rudeness_default", entry.rudeness_default),
+                                 ("rudeness_max", entry.rudeness_max)) if v is not None}
+        if upd:
+            policy = policy.model_copy(update=upd)
+        out[entry.sha256] = (entry.name, policy)
     return out
 
 
