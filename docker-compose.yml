@@ -1,0 +1,41 @@
+# scrapegate: aggregator API (+MCP) with a bundled SearXNG.
+# Both run on the host's own connection (not through gluetun/VPN), so search
+# engines see the home IP. Ports are bound to the LAN address only.
+services:
+  searxng:
+    # Moved here from ~/searxng: same image, port, caps and settings.
+    image: docker.io/searxng/searxng:latest
+    container_name: ${SEARXNG_CONTAINER:-searxng}
+    restart: unless-stopped
+    ports:
+      - ${BIND_IP:-192.168.8.117}:${SEARXNG_HOST_PORT:-8001}:8001   # SearXNG web UI + JSON API (/search?format=json)
+    volumes:
+      - ./searxng:/etc/searxng
+      - searxng-cache:/var/cache/searxng
+    environment:
+      - SEARXNG_PORT=8001
+      - SEARXNG_BASE_URL=http://${BIND_IP:-192.168.8.117}:${SEARXNG_HOST_PORT:-8001}/
+      - SEARXNG_SECRET=${SEARXNG_SECRET:?set SEARXNG_SECRET in .env}
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+
+  api:
+    build: .
+    container_name: ${API_CONTAINER:-scrapegate}
+    restart: unless-stopped
+    depends_on: [searxng]
+    ports:
+      - ${BIND_IP:-192.168.8.117}:${API_HOST_PORT:-8003}:8003       # REST (/docs) + MCP (/mcp)
+    env_file: .env
+    environment:
+      - SEARXNG_URL=http://searxng:8001
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+
+volumes:
+  searxng-cache:

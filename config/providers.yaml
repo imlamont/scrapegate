@@ -1,0 +1,105 @@
+# Provider routing + spend guard configuration.
+#
+# tier:          0 = self-hosted / unlimited free, 1 = recurring or trial free quota, 2 = one-time grant (used last)
+# kind:          monthly (cap resets on reset_day) | one_time (cap is lifetime) | unlimited (no cap)
+# monthly_cap:   HARD STOP. scrapegate never sends a request that would push usage past this.
+#                Keep it at or below the provider's free allowance. Units are the provider's own credits.
+# ops.<op>.rank: lower = tried first. Within a rank, the provider with the most remaining quota (%) goes first.
+# ops.<op>.cost: estimated credits per call (actual cost is used when the provider reports it).
+#
+# Free-tier figures are as of Dec 2026 and vary by source: check each dashboard and adjust caps.
+# A provider is enabled only when its API key env var is set (tier-0 providers need none).
+
+providers:
+  searxng:
+    tier: 0
+    kind: unlimited
+    ops:
+      search: {rank: 0, cost: 0}
+
+  local:            # direct httpx fetch from this host (+ sitemap/link discovery for map/crawl)
+    tier: 0
+    kind: unlimited
+    ops:
+      scrape: {rank: 0, cost: 0}
+      map: {rank: 0, cost: 0}
+
+  jina:             # r.jina.ai reader; free without a key (rate limited), free trial tokens with one
+    tier: 1
+    kind: unlimited
+    ops:
+      scrape: {rank: 10, cost: 0}
+
+  tavily:           # ~1,000 credits/month free
+    tier: 1
+    kind: monthly
+    monthly_cap: 950
+    reset_day: 1
+    ops:
+      search: {rank: 10, cost: 1}
+      scrape: {rank: 20, cost: 1}
+
+  brave:            # ~$5/month free credit (~1,000 queries); card on file -> keep cap under it
+    tier: 1
+    kind: monthly
+    monthly_cap: 900
+    reset_day: 1
+    ops:
+      search: {rank: 10, cost: 1}
+
+  exa:              # free credits; unit = requests. Verify on dashboard.
+    tier: 1
+    kind: monthly
+    monthly_cap: 900
+    reset_day: 1
+    ops:
+      search: {rank: 15, cost: 1}
+      scrape: {rank: 25, cost: 1}
+
+  firecrawl:        # ~1,000 credits/month free (scrape 1, search ~2 per 10 results, map 1, crawl 1/page)
+    tier: 1
+    kind: monthly
+    monthly_cap: 950
+    reset_day: 1
+    ops:
+      search: {rank: 15, cost: 2}
+      scrape: {rank: 20, cost: 1}
+      map: {rank: 10, cost: 1}
+      crawl: {rank: 10, cost: 1}   # per page; reserved as limit x cost up front
+
+  scraperapi:       # ~1,000 credits/month free (plain 1, render 10)
+    tier: 1
+    kind: monthly
+    monthly_cap: 950
+    reset_day: 1
+    ops:
+      scrape: {rank: 20, cost: 1, cost_js: 10}
+
+  scrapfly:         # 1,000 credits/month free (base 1, +render_js 5, asp adds more; actual cost read from response)
+    tier: 1
+    kind: monthly
+    monthly_cap: 950
+    reset_day: 1
+    ops:
+      scrape: {rank: 30, cost: 1, cost_js: 6, cost_antibot: 30}
+
+  brightdata:       # trial/credit based: real money after that. Unit = requests. Verify on dashboard.
+    tier: 1
+    kind: one_time
+    monthly_cap: 500
+    ops:
+      scrape: {rank: 40, cost: 1}       # needs BRIGHTDATA_ZONE (Web Unlocker zone)
+      search: {rank: 30, cost: 1}       # needs BRIGHTDATA_SERP_ZONE (SERP API zone)
+
+  serper:           # 2,500 one-time free Google queries -> used last
+    tier: 2
+    kind: one_time
+    monthly_cap: 2400
+    ops:
+      search: {rank: 50, cost: 1}
+
+# Cache TTLs in seconds (override per request with ?fresh=true)
+cache_ttl:
+  search: 21600     # 6h
+  scrape: 86400     # 24h
+  map: 86400        # 24h

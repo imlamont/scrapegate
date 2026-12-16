@@ -1,0 +1,8 @@
+.venv
+.git
+data
+.env
+config/keys.yaml
+tests
+__pycache__
+*.db
