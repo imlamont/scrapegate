@@ -209,7 +209,7 @@ async def test_crawl_skips_disallowed_and_honors_delay(make_service, _politeness
     done = await svc.crawl_get(job.id)
     assert done.status == "completed" and done.pages_done == 2
     assert done.skipped_robots == 1 and not priv.called
-    assert _politeness_reset.count(7.0) == 2
+    assert _politeness_reset.count(7.0) == 1  # one delay between the two pages, none after the last
 
 
 @respx.mock
